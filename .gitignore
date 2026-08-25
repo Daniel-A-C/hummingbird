@@ -1,0 +1,3 @@
+# Compiled binaries produced by `go build` / install.sh
+/hummingbird
+/directoryUtils
