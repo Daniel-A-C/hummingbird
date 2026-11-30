@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -255,5 +256,141 @@ func TestLayoutHelpers(t *testing.T) {
 	}
 	if got := truncatePathLeft("~/Documents/programs/hummingbird", 16); got != "…ams/hummingbird" {
 		t.Errorf("truncatePathLeft: want %q, got %q", "…ams/hummingbird", got)
+	}
+}
+
+func setupLargeDir(t *testing.T, count int) string {
+	t.Helper()
+	root := t.TempDir()
+	for i := 0; i < count; i++ {
+		name := fmt.Sprintf("file_%02d.txt", i)
+		if err := os.WriteFile(filepath.Join(root, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+func TestModel_PaginationBracketKeysAndHintSelection(t *testing.T) {
+	root := setupLargeDir(t, 45)
+	m := NewModel(root, NewStyles(nil))
+	// Tall terminal fits all 20 hint items per page (20 + 3 spacers = 23 lines + 11 chrome = 34+)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	m = next.(Model)
+
+	if m.pageSize() != 20 {
+		t.Fatalf("expected pageSize 20, got %d", m.pageSize())
+	}
+	if m.totalPages() != 3 {
+		t.Fatalf("expected 3 pages for 45 items, got %d", m.totalPages())
+	}
+	if !strings.Contains(m.View(), "Page 1/3") {
+		t.Errorf("expected 'Page 1/3' indicator on first page")
+	}
+
+	// '[' at page 0 stays at page 0
+	next, _ = m.Update(keyMsg('['))
+	m = next.(Model)
+	if m.page != 0 {
+		t.Fatalf("expected page to clamp at 0, got %d", m.page)
+	}
+
+	// ']' advances to page 1 (Page 2/3)
+	next, _ = m.Update(keyMsg(']'))
+	m = next.(Model)
+	if m.page != 1 {
+		t.Fatalf("expected page 1 after ']', got %d", m.page)
+	}
+	if !strings.Contains(m.View(), "Page 2/3") {
+		t.Errorf("expected 'Page 2/3' indicator on second page")
+	}
+
+	// Selecting 'a' on page 1 picks file_20.txt
+	next, cmd := m.Update(keyMsg('a'))
+	if cmd == nil {
+		t.Fatalf("expected tea.Quit when selecting file on page 2")
+	}
+	m = next.(Model)
+	want := filepath.Join(root, "file_20.txt")
+	if m.ResultPath() != want {
+		t.Fatalf("expected ResultPath %q, got %q", want, m.ResultPath())
+	}
+}
+
+func TestModel_TabToggleAndCursorModeNavigation(t *testing.T) {
+	root := setupLargeDir(t, 25)
+	m := NewModel(root, NewStyles(nil))
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	m = next.(Model)
+
+	if m.mode != modeHint {
+		t.Fatalf("expected initial modeHint")
+	}
+
+	// Tab switches to Cursor Mode
+	next, _ = m.Update(specialKey(tea.KeyTab))
+	m = next.(Model)
+	if m.mode != modeCursor {
+		t.Fatalf("expected modeCursor after Tab")
+	}
+	view := m.View()
+	if !strings.Contains(view, "CURSOR") || !strings.Contains(view, "▸") {
+		t.Errorf("expected CURSOR pill and '▸' marker in cursor mode")
+	}
+
+	// 'G' jumps to last entry (index 24, page 1)
+	next, _ = m.Update(keyMsg('G'))
+	m = next.(Model)
+	if m.cursor != 24 || m.page != 1 {
+		t.Fatalf("expected cursor=24 page=1 after 'G', got cursor=%d page=%d", m.cursor, m.page)
+	}
+
+	// 'g' jumps back to first entry (index 0, page 0)
+	next, _ = m.Update(keyMsg('g'))
+	m = next.(Model)
+	if m.cursor != 0 || m.page != 0 {
+		t.Fatalf("expected cursor=0 page=0 after 'g', got cursor=%d page=%d", m.cursor, m.page)
+	}
+
+	// Move down 20 times with 'j' to cross into page 1 (index 20)
+	for i := 0; i < 20; i++ {
+		next, _ = m.Update(keyMsg('j'))
+		m = next.(Model)
+	}
+	if m.cursor != 20 || m.page != 1 {
+		t.Fatalf("expected cursor=20 page=1 after 20x 'j', got cursor=%d page=%d", m.cursor, m.page)
+	}
+
+	// Move up 1 with 'k' crosses back to page 0 (index 19)
+	next, _ = m.Update(keyMsg('k'))
+	m = next.(Model)
+	if m.cursor != 19 || m.page != 0 {
+		t.Fatalf("expected cursor=19 page=0 after 'k', got cursor=%d page=%d", m.cursor, m.page)
+	}
+
+	// Enter opens file_19.txt and quits
+	next, cmd := m.Update(specialKey(tea.KeyEnter))
+	if cmd == nil {
+		t.Fatalf("expected tea.Quit on Enter over file in cursor mode")
+	}
+	m = next.(Model)
+	want := filepath.Join(root, "file_19.txt")
+	if m.ResultPath() != want {
+		t.Fatalf("expected ResultPath %q, got %q", want, m.ResultPath())
+	}
+}
+
+func TestModel_ShortTerminalAdaptsPageSize(t *testing.T) {
+	root := setupLargeDir(t, 20)
+	m := NewModel(root, NewStyles(nil))
+	// Height 24 => maxEntryLines = 13 => fits 11 items (11 + 2 spacers = 13)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = next.(Model)
+
+	if m.pageSize() != 11 {
+		t.Fatalf("expected responsive pageSize 11 on height 24, got %d", m.pageSize())
+	}
+	if m.totalPages() != 2 {
+		t.Fatalf("expected 2 pages for 20 items at pageSize 11, got %d", m.totalPages())
 	}
 }

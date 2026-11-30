@@ -14,6 +14,8 @@ type Styles struct {
 	AppTitle   lipgloss.Style
 	Muted      lipgloss.Style
 	ModePill   lipgloss.Style
+	CursorPill lipgloss.Style
+	PagePill   lipgloss.Style
 	ActivePill lipgloss.Style
 	WarnPill   lipgloss.Style
 	OffPill    lipgloss.Style
@@ -33,6 +35,8 @@ type Styles struct {
 	HiddenDir     lipgloss.Style
 	HiddenFile    lipgloss.Style
 	KeyBadge      lipgloss.Style
+	CursorMarker  lipgloss.Style
+	CursorRow     lipgloss.Style
 
 	// Chrome, modals & feedback
 	CardBox  lipgloss.Style
@@ -55,6 +59,8 @@ func NewStyles(r *lipgloss.Renderer) Styles {
 		AppTitle:   r.NewStyle().Bold(true).Foreground(lipgloss.Color("#4EC9B0")),
 		Muted:      r.NewStyle().Foreground(lipgloss.Color("#8E95B4")),
 		ModePill:   r.NewStyle().Bold(true).Foreground(lipgloss.Color("#4EC9B0")).Background(lipgloss.Color("#2D3047")).Padding(0, 1),
+		CursorPill: r.NewStyle().Bold(true).Foreground(lipgloss.Color("#FF7CCB")).Background(lipgloss.Color("#2D3047")).Padding(0, 1),
+		PagePill:   r.NewStyle().Foreground(lipgloss.Color("#8BE9FD")).Background(lipgloss.Color("#2D3047")).Padding(0, 1),
 		ActivePill: r.NewStyle().Bold(true).Foreground(lipgloss.Color("#50FA7B")).Background(lipgloss.Color("#2D3047")).Padding(0, 1),
 		WarnPill:   r.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFB86C")).Background(lipgloss.Color("#2D3047")).Padding(0, 1),
 		OffPill:    r.NewStyle().Foreground(lipgloss.Color("#8E95B4")).Background(lipgloss.Color("#2D3047")).Padding(0, 1),
@@ -76,6 +82,8 @@ func NewStyles(r *lipgloss.Renderer) Styles {
 		HiddenDir:     r.NewStyle().Bold(true).Foreground(lipgloss.Color("#8E95B4")),
 		HiddenFile:    r.NewStyle().Foreground(lipgloss.Color("#8E95B4")),
 		KeyBadge:      r.NewStyle().Bold(true).Foreground(lipgloss.Color("#4EC9B0")),
+		CursorMarker:  r.NewStyle().Bold(true).Foreground(lipgloss.Color("#FF7CCB")),
+		CursorRow:     r.NewStyle().Background(lipgloss.Color("#2D3047")).Bold(true),
 
 		CardBox: r.NewStyle().
 			Border(lipgloss.RoundedBorder()).

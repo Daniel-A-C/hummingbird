@@ -18,6 +18,13 @@ const (
 	viewSettings
 )
 
+type inputMode int
+
+const (
+	modeHint inputMode = iota
+	modeCursor
+)
+
 // Model holds all application state for the Bubble Tea TUI.
 type Model struct {
 	currentDir   string
@@ -27,6 +34,9 @@ type Model struct {
 	selectedFile string
 	errMsg       string
 	view         viewMode
+	mode         inputMode
+	page         int
+	cursor       int
 	width        int
 	height       int
 	styles       Styles
@@ -39,6 +49,7 @@ func NewModel(startDir string, styles Styles) Model {
 		showHidden: false,
 		showHints:  true,
 		view:       viewBrowse,
+		mode:       modeHint,
 		styles:     styles,
 	}
 	m.reloadDir()
@@ -58,15 +69,96 @@ func (m Model) frameWidth() int {
 	return responsiveFrameWidth(m.width, defaultFrameWidth, minFrameWidth)
 }
 
+func (m Model) maxEntryLines() int {
+	height := m.height
+	if height <= 0 {
+		// Default large enough to fit a full 20-item page (20 rows + 3 group spacers = 23 lines).
+		return 23
+	}
+	// Chrome budget: header(1) + locationCard(3) + spacers(2) + divider(1) + status(1) + footer(1) + margin(2)
+	maxLines := height - 11
+	if maxLines < 5 {
+		maxLines = 5
+	}
+	return maxLines
+}
+
+// pageSize returns how many entries fit on a single page, capped at len(hintKeys) (20)
+// and bounded by the available terminal height (accounting for 5-item group spacer lines).
+func (m Model) pageSize() int {
+	maxLines := m.maxEntryLines()
+	capItems := len(hintKeys)
+	best := 1
+	for n := 1; n <= capItems; n++ {
+		linesNeeded := n + (n-1)/5
+		if linesNeeded > maxLines {
+			break
+		}
+		best = n
+	}
+	return best
+}
+
+func (m Model) totalPages() int {
+	if len(m.entries) == 0 {
+		return 1
+	}
+	ps := m.pageSize()
+	return (len(m.entries) + ps - 1) / ps
+}
+
+func (m Model) pageBounds() (start, end int) {
+	if len(m.entries) == 0 {
+		return 0, 0
+	}
+	ps := m.pageSize()
+	start = m.page * ps
+	if start >= len(m.entries) {
+		start = (m.totalPages() - 1) * ps
+	}
+	end = start + ps
+	if end > len(m.entries) {
+		end = len(m.entries)
+	}
+	return start, end
+}
+
+func (m *Model) clampPagination() {
+	if len(m.entries) == 0 {
+		m.page = 0
+		m.cursor = 0
+		return
+	}
+	if m.cursor < 0 {
+		m.cursor = 0
+	}
+	if m.cursor >= len(m.entries) {
+		m.cursor = len(m.entries) - 1
+	}
+	total := m.totalPages()
+	if m.page < 0 {
+		m.page = 0
+	}
+	if m.page >= total {
+		m.page = total - 1
+	}
+	if m.mode == modeCursor {
+		m.page = m.cursor / m.pageSize()
+	}
+}
+
 func (m *Model) reloadDir() {
 	entries, err := ReadDirEntries(m.currentDir, m.showHidden)
 	if err != nil {
 		m.entries = nil
+		m.page = 0
+		m.cursor = 0
 		m.errMsg = fmt.Sprintf("Error reading directory: %v", err)
 		return
 	}
 	m.entries = entries
 	m.errMsg = ""
+	m.clampPagination()
 }
 
 func (m *Model) navigateTo(dir string) {
@@ -77,7 +169,52 @@ func (m *Model) navigateTo(dir string) {
 	}
 	m.currentDir = dir
 	m.entries = entries
+	m.page = 0
+	m.cursor = 0
 	m.errMsg = ""
+}
+
+func (m *Model) openEntry(idx int) (quit bool) {
+	if idx < 0 || idx >= len(m.entries) {
+		return false
+	}
+	entry := m.entries[idx]
+	if entry.IsDir {
+		m.navigateTo(entry.Path)
+		return false
+	}
+	m.selectedFile = entry.Path
+	return true
+}
+
+func (m *Model) nextPage() {
+	if m.page < m.totalPages()-1 {
+		m.page++
+		start, _ := m.pageBounds()
+		m.cursor = start
+	}
+}
+
+func (m *Model) prevPage() {
+	if m.page > 0 {
+		m.page--
+		start, _ := m.pageBounds()
+		m.cursor = start
+	}
+}
+
+func (m *Model) moveCursor(delta int) {
+	if len(m.entries) == 0 {
+		return
+	}
+	m.cursor += delta
+	if m.cursor < 0 {
+		m.cursor = 0
+	}
+	if m.cursor >= len(m.entries) {
+		m.cursor = len(m.entries) - 1
+	}
+	m.page = m.cursor / m.pageSize()
 }
 
 func (m Model) Init() tea.Cmd {
@@ -89,6 +226,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		m.clampPagination()
 		return m, nil
 
 	case tea.KeyMsg:
@@ -103,12 +241,42 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
+	// Shared keys across both Hint Mode and Cursor Mode
 	switch key {
 	case "esc", "ctrl+c", "q":
 		return m, tea.Quit
+	case "tab":
+		if m.mode == modeHint {
+			m.mode = modeCursor
+			start, end := m.pageBounds()
+			if m.cursor < start || m.cursor >= end {
+				m.cursor = start
+			}
+		} else {
+			m.mode = modeHint
+		}
+		return m, nil
+	case "[", "pgup":
+		m.prevPage()
+		return m, nil
+	case "]", "pgdown":
+		m.nextPage()
+		return m, nil
+	case "?":
+		m.view = viewSettings
+		return m, nil
+	}
+
+	if m.mode == modeCursor {
+		return m.updateCursorMode(key)
+	}
+	return m.updateHintMode(key)
+}
+
+func (m Model) updateHintMode(key string) (tea.Model, tea.Cmd) {
+	switch key {
 	case "e":
-		parent := ParentDir(m.currentDir)
-		if parent != m.currentDir {
+		if parent := ParentDir(m.currentDir); parent != m.currentDir {
 			m.navigateTo(parent)
 		}
 		return m, nil
@@ -119,23 +287,62 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "u":
 		m.showHints = !m.showHints
 		return m, nil
-	case "?":
-		m.view = viewSettings
+	case "up":
+		m.mode = modeCursor
+		start, _ := m.pageBounds()
+		m.cursor = start
+		m.moveCursor(-1)
+		return m, nil
+	case "down":
+		m.mode = modeCursor
+		start, _ := m.pageBounds()
+		m.cursor = start
 		return m, nil
 	}
 
 	if idx := strings.Index(hintKeys, key); idx >= 0 && len(key) == 1 {
-		if idx < len(m.entries) {
-			entry := m.entries[idx]
-			if entry.IsDir {
-				m.navigateTo(entry.Path)
-				return m, nil
+		start, end := m.pageBounds()
+		target := start + idx
+		if target < end {
+			if m.openEntry(target) {
+				return m, tea.Quit
 			}
-			m.selectedFile = entry.Path
-			return m, tea.Quit
 		}
 	}
 
+	return m, nil
+}
+
+func (m Model) updateCursorMode(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "up", "k":
+		m.moveCursor(-1)
+	case "down", "j":
+		m.moveCursor(1)
+	case "g", "home":
+		if len(m.entries) > 0 {
+			m.cursor = 0
+			m.page = 0
+		}
+	case "G", "end":
+		if len(m.entries) > 0 {
+			m.cursor = len(m.entries) - 1
+			m.page = m.cursor / m.pageSize()
+		}
+	case "enter", "l", "right":
+		if m.openEntry(m.cursor) {
+			return m, tea.Quit
+		}
+	case "h", "left", "backspace", "e":
+		if parent := ParentDir(m.currentDir); parent != m.currentDir {
+			m.navigateTo(parent)
+		}
+	case "y", ".":
+		m.showHidden = !m.showHidden
+		m.reloadDir()
+	case "u":
+		m.showHints = !m.showHints
+	}
 	return m, nil
 }
 
@@ -155,23 +362,12 @@ func (m Model) View() string {
 
 func (m Model) renderBrowseView() string {
 	fw := m.frameWidth()
-	height := m.height
-	if height <= 0 {
-		height = 28
-	}
 
 	headerZone := m.renderHeader(fw)
 	locationZone := m.renderLocationCard(fw)
-
-	// Chrome budget: header(1) + locationCard(3) + spacers(2) + divider(1) + status(1) + footer(1) + margin(2)
-	maxEntryLines := height - 11
-	if maxEntryLines < 5 {
-		maxEntryLines = 5
-	}
-	bodyZone, overflowCount := m.renderEntries(fw, maxEntryLines)
-
+	bodyZone := m.renderEntries(fw)
 	dividerZone := renderDivider(m.styles.Divider, fw)
-	statusZone := m.renderStatusLine(fw, overflowCount)
+	statusZone := m.renderStatusLine(fw)
 	footerZone := m.renderFooter(fw)
 
 	parts := []string{
@@ -205,7 +401,14 @@ func (m Model) renderHeader(frameWidth int) string {
 	left := m.styles.AppTitle.Render("hummingbird") + m.styles.Muted.Render(summary)
 
 	var pills []string
-	pills = append(pills, m.styles.ModePill.Render("HINT"))
+	if m.totalPages() > 1 {
+		pills = append(pills, m.styles.PagePill.Render(fmt.Sprintf("Page %d/%d", m.page+1, m.totalPages())))
+	}
+	if m.mode == modeCursor {
+		pills = append(pills, m.styles.CursorPill.Render("CURSOR"))
+	} else {
+		pills = append(pills, m.styles.ModePill.Render("HINT"))
+	}
 	if m.showHidden {
 		pills = append(pills, m.styles.WarnPill.Render("HIDDEN"))
 	}
@@ -240,15 +443,20 @@ func (m Model) styleBreadcrumb(path string) string {
 	return m.styles.PathParent.Render(parent) + m.styles.PathCurrent.Render(current)
 }
 
-func (m Model) renderEntries(frameWidth, maxLines int) (string, int) {
+func (m Model) renderEntries(frameWidth int) string {
 	if len(m.entries) == 0 {
 		if m.errMsg != "" {
-			return "  " + m.styles.Muted.Render("(unable to read directory)"), 0
+			return "  " + m.styles.Muted.Render("(unable to read directory)")
 		}
-		return "  " + m.styles.Empty.Render("(empty directory)"), 0
+		return "  " + m.styles.Empty.Render("(empty directory)")
 	}
 
-	// Prefix is "  a)  " (6 cols) when hints are shown, or "  " (2 cols) when hidden.
+	start, end := m.pageBounds()
+	pageEntries := m.entries[start:end]
+
+	// Prefix layout:
+	// - Cursor mode: "▸ " (2 cols) + optional "a)  " (4 cols when hints shown)
+	// - Hint mode:   "  " (2 cols) + optional "a)  " (4 cols when hints shown)
 	prefixWidth := 2
 	if m.showHints {
 		prefixWidth = 6
@@ -259,39 +467,45 @@ func (m Model) renderEntries(frameWidth, maxLines int) (string, int) {
 	}
 
 	var rows []string
-	lineCount := 0
-	displayed := 0
-
-	for i, entry := range m.entries {
+	for i, entry := range pageEntries {
 		if i > 0 && i%5 == 0 {
-			if lineCount+2 > maxLines {
-				break
-			}
 			rows = append(rows, "")
-			lineCount++
-		} else if lineCount >= maxLines {
-			break
+		}
+
+		absIdx := start + i
+		isSelected := m.mode == modeCursor && absIdx == m.cursor
+
+		lead := "  "
+		if isSelected {
+			lead = m.styles.CursorMarker.Render("▸") + " "
 		}
 
 		name := truncateToWidth(entry.DisplayName(), maxNameWidth)
 		styledName := m.styleEntry(entry, name)
 
+		var row string
 		if m.showHints {
 			badge := "    "
 			if i < len(hintKeys) {
-				badge = m.styles.KeyBadge.Render(string(hintKeys[i])+")") + "  "
+				badgeStr := string(hintKeys[i]) + ")"
+				if m.mode == modeCursor {
+					badge = m.styles.Muted.Render(badgeStr) + "  "
+				} else {
+					badge = m.styles.KeyBadge.Render(badgeStr) + "  "
+				}
 			}
-			rows = append(rows, "  "+badge+styledName)
+			row = lead + badge + styledName
 		} else {
-			rows = append(rows, "  "+styledName)
+			row = lead + styledName
 		}
 
-		lineCount++
-		displayed++
+		if isSelected {
+			row = m.styles.CursorRow.Width(frameWidth).Render(row)
+		}
+		rows = append(rows, row)
 	}
 
-	overflow := len(m.entries) - displayed
-	return strings.Join(rows, "\n"), overflow
+	return strings.Join(rows, "\n")
 }
 
 func (m Model) styleEntry(entry Entry, name string) string {
@@ -315,24 +529,42 @@ func (m Model) styleEntry(entry Entry, name string) string {
 	}
 }
 
-func (m Model) renderStatusLine(frameWidth, overflow int) string {
+func (m Model) renderStatusLine(frameWidth int) string {
 	if m.errMsg != "" {
 		return m.styles.Error.Render(truncateToWidth(m.errMsg, frameWidth))
-	}
-	if overflow > 0 {
-		return m.styles.Muted.Render(fmt.Sprintf("+%d more entries not shown", overflow))
 	}
 	return ""
 }
 
 func (m Model) renderFooter(frameWidth int) string {
-	parts := []string{
-		m.styles.FooterKey.Render("e)") + " Parent",
-		m.styles.FooterKey.Render("y)") + " Hidden",
-		m.styles.FooterKey.Render("u)") + " Hints",
-		m.styles.FooterKey.Render("?)") + " Settings",
-		m.styles.FooterKey.Render("q)") + " Quit",
+	var parts []string
+	if m.mode == modeCursor {
+		parts = []string{
+			m.styles.FooterKey.Render("Tab)") + " Hints",
+			m.styles.FooterKey.Render("↑/↓/j/k)") + " Move",
+			m.styles.FooterKey.Render("Enter/l)") + " Open",
+			m.styles.FooterKey.Render("h/e)") + " Parent",
+		}
+		if m.totalPages() > 1 {
+			parts = append(parts, m.styles.FooterKey.Render("[/])")+" Page")
+		}
+		parts = append(parts, m.styles.FooterKey.Render("q)")+" Quit")
+	} else {
+		parts = []string{
+			m.styles.FooterKey.Render("Tab)") + " Cursor",
+		}
+		if m.totalPages() > 1 {
+			parts = append(parts, m.styles.FooterKey.Render("[/])")+" Page")
+		}
+		parts = append(parts,
+			m.styles.FooterKey.Render("e)")+" Parent",
+			m.styles.FooterKey.Render("y)")+" Hidden",
+			m.styles.FooterKey.Render("u)")+" Hints",
+			m.styles.FooterKey.Render("?)")+" Settings",
+			m.styles.FooterKey.Render("q)")+" Quit",
+		)
 	}
+
 	raw := strings.Join(parts, "  •  ")
 	r := m.styles.Renderer
 	if r == nil {
