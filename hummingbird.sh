@@ -87,3 +87,4 @@ hummingbird() {
 }
 
 alias h="hummingbird"
+alias H="hummingbird"

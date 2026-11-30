@@ -1,37 +1,61 @@
 package main
 
 import (
-	"github.com/gdamore/tcell/v2"
+	"fmt"
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
-func RunSettingsMenu() {
-
-	run := true
-	printSettingsMenu()
-
-	for run {
-		for !s.HasPendingEvent() { }
-
-		switch ev := s.PollEvent().(type) {
-		case *tcell.EventKey:
-			if ev.Key() == tcell.KeyEscape || string(ev.Rune()) == "q" || ev.Key() == tcell.KeyCtrlC {
-				run = false
-				break
-			}
-			
-		}
+func (m Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "ctrl+c":
+		return m, tea.Quit
+	case "esc", "q", "?":
+		m.view = viewBrowse
+		return m, nil
+	case "y":
+		m.showHidden = !m.showHidden
+		m.reloadDir()
+		return m, nil
+	case "u":
+		m.showHints = !m.showHints
+		return m, nil
 	}
-	PrintCurrentDir()
+	return m, nil
 }
 
-func printSettingsMenu() {
-	s.Clear()
-	// settings := {"Display Hidden Contents", "Display Key Hints"}
+func (m Model) renderSettingsView() string {
+	hiddenState := "off"
+	if m.showHidden {
+		hiddenState = "on"
+	}
+	hintsState := "off"
+	if m.showHints {
+		hintsState = "on"
+	}
 
-	_, h := s.Size()
-	EmitStrMid(h-1, tcell.StyleDefault, "settings")
+	lines := []string{
+		m.styles.Title.Render("Settings"),
+		"",
+		fmt.Sprintf("%s  Show hidden files: %s", m.styles.Hint.Render("y)"), hiddenState),
+		fmt.Sprintf("%s  Show key hints:    %s", m.styles.Hint.Render("u)"), hintsState),
+		"",
+		m.styles.Subtitle.Render("Press Esc, q, or ? to return"),
+	}
 
-	// PrintSelectionKeyHints()
+	body := strings.Join(lines, "\n")
+	if m.width <= 0 || m.height <= 0 {
+		return body
+	}
 
-	s.Show()
+	contentHeight := m.height - 1
+	if contentHeight < 1 {
+		contentHeight = 1
+	}
+
+	centered := lipgloss.Place(m.width, contentHeight, lipgloss.Center, lipgloss.Center, body)
+	footer := lipgloss.PlaceHorizontal(m.width, lipgloss.Center, m.styles.Path.Render("settings"))
+	return centered + "\n" + footer
 }
