@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -27,35 +26,61 @@ func (m Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) renderSettingsView() string {
-	hiddenState := "off"
-	if m.showHidden {
-		hiddenState = "on"
+	fw := m.frameWidth()
+
+	header := renderSplitLine(
+		m.styles.AppTitle.Render("hummingbird")+m.styles.Muted.Render("  ·  Settings"),
+		m.styles.ModePill.Render("SETTINGS"),
+		fw,
+	)
+
+	boxInnerWidth := fw - 2
+	if boxInnerWidth < 20 {
+		boxInnerWidth = 20
 	}
-	hintsState := "off"
-	if m.showHints {
-		hintsState = "on"
+	contentWidth := boxInnerWidth - 4
+	if contentWidth < 12 {
+		contentWidth = 12
 	}
 
-	lines := []string{
-		m.styles.Title.Render("Settings"),
+	togglePill := func(on bool) string {
+		if on {
+			return m.styles.ActivePill.Render("ON")
+		}
+		return m.styles.OffPill.Render("OFF")
+	}
+
+	rowHidden := renderSplitLine(
+		m.styles.KeyBadge.Render("y)")+"  "+m.styles.File.Render("Show hidden files"),
+		togglePill(m.showHidden),
+		contentWidth,
+	)
+	rowHints := renderSplitLine(
+		m.styles.KeyBadge.Render("u)")+"  "+m.styles.File.Render("Show key hints"),
+		togglePill(m.showHints),
+		contentWidth,
+	)
+
+	card := m.styles.CardBox.Width(boxInnerWidth).Render(
+		strings.Join([]string{rowHidden, "", rowHints}, "\n"),
+	)
+
+	divider := renderDivider(m.styles.Divider, fw)
+	footer := m.styles.Footer.Render(
+		m.styles.FooterKey.Render("y)") + " Toggle hidden  •  " +
+			m.styles.FooterKey.Render("u)") + " Toggle hints  •  " +
+			m.styles.FooterKey.Render("Esc / q / ?)") + " Back",
+	)
+
+	assembled := lipgloss.JoinVertical(
+		lipgloss.Left,
+		header,
 		"",
-		fmt.Sprintf("%s  Show hidden files: %s", m.styles.Hint.Render("y)"), hiddenState),
-		fmt.Sprintf("%s  Show key hints:    %s", m.styles.Hint.Render("u)"), hintsState),
+		card,
 		"",
-		m.styles.Subtitle.Render("Press Esc, q, or ? to return"),
-	}
+		divider,
+		footer,
+	)
 
-	body := strings.Join(lines, "\n")
-	if m.width <= 0 || m.height <= 0 {
-		return body
-	}
-
-	contentHeight := m.height - 1
-	if contentHeight < 1 {
-		contentHeight = 1
-	}
-
-	centered := lipgloss.Place(m.width, contentHeight, lipgloss.Center, lipgloss.Center, body)
-	footer := lipgloss.PlaceHorizontal(m.width, lipgloss.Center, m.styles.Path.Render("settings"))
-	return centered + "\n" + footer
+	return renderFrame(m.styles.Renderer, fw, assembled)
 }

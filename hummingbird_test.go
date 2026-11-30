@@ -35,6 +35,11 @@ func setupTestDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 
+	// Executable script
+	if err := os.WriteFile(filepath.Join(root, "run.sh"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	// Hidden file
 	if err := os.WriteFile(filepath.Join(root, ".secret"), []byte("hidden"), 0o644); err != nil {
 		t.Fatal(err)
@@ -53,16 +58,16 @@ func setupTestDir(t *testing.T) string {
 	return root
 }
 
-func TestReadDirEntries_HiddenAndSymlinks(t *testing.T) {
+func TestReadDirEntries_HiddenSymlinksAndExecutables(t *testing.T) {
 	root := setupTestDir(t)
 
 	entries, err := ReadDirEntries(root, false)
 	if err != nil {
 		t.Fatalf("ReadDirEntries failed: %v", err)
 	}
-	// Expect alpha_dir, beta.txt, link_to_dir, z_broken_link (no .secret)
-	if len(entries) != 4 {
-		t.Fatalf("expected 4 visible entries, got %d: %+v", len(entries), entries)
+	// Expect alpha_dir, beta.txt, link_to_dir, run.sh, z_broken_link (no .secret)
+	if len(entries) != 5 {
+		t.Fatalf("expected 5 visible entries, got %d: %+v", len(entries), entries)
 	}
 
 	byName := make(map[string]Entry, len(entries))
@@ -70,11 +75,14 @@ func TestReadDirEntries_HiddenAndSymlinks(t *testing.T) {
 		byName[e.Name] = e
 	}
 
-	if !byName["alpha_dir"].IsDir {
-		t.Errorf("expected alpha_dir to be a directory")
+	if !byName["alpha_dir"].IsDir || byName["alpha_dir"].IsExecutable {
+		t.Errorf("expected alpha_dir to be a non-executable directory, got %+v", byName["alpha_dir"])
 	}
-	if byName["beta.txt"].IsDir {
-		t.Errorf("expected beta.txt to be a file")
+	if byName["beta.txt"].IsDir || byName["beta.txt"].IsExecutable {
+		t.Errorf("expected beta.txt to be a regular file, got %+v", byName["beta.txt"])
+	}
+	if !byName["run.sh"].IsExecutable || byName["run.sh"].DisplayName() != "run.sh*" {
+		t.Errorf("expected run.sh to be executable with '*' suffix, got %+v (%q)", byName["run.sh"], byName["run.sh"].DisplayName())
 	}
 	if !byName["link_to_dir"].IsDir || !byName["link_to_dir"].IsSymlink {
 		t.Errorf("expected link_to_dir to resolve as symlink directory, got %+v", byName["link_to_dir"])
@@ -87,8 +95,20 @@ func TestReadDirEntries_HiddenAndSymlinks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDirEntries(showHidden=true) failed: %v", err)
 	}
-	if len(allEntries) != 5 {
-		t.Fatalf("expected 5 entries with hidden enabled, got %d", len(allEntries))
+	if len(allEntries) != 6 {
+		t.Fatalf("expected 6 entries with hidden enabled, got %d", len(allEntries))
+	}
+	foundSecret := false
+	for _, e := range allEntries {
+		if e.Name == ".secret" {
+			foundSecret = true
+			if !e.IsHidden {
+				t.Errorf("expected .secret to have IsHidden=true")
+			}
+		}
+	}
+	if !foundSecret {
+		t.Errorf("expected .secret when showHidden=true")
 	}
 }
 
@@ -143,32 +163,36 @@ func TestModel_SelectFileQuitsWithPath(t *testing.T) {
 	}
 }
 
-func TestModel_TogglesAndSettingsView(t *testing.T) {
+func TestModel_TogglesBrowseAndSettingsViews(t *testing.T) {
 	root := setupTestDir(t)
 	m := NewModel(root, NewStyles(nil))
-	next, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	m = next.(Model)
 
-	// Toggle hidden with 'y'
-	if m.showHidden {
-		t.Fatalf("expected showHidden=false initially")
+	// Initial browse view should include header, classic a) hints, divider, and footer
+	initialView := m.View()
+	for _, want := range []string{"hummingbird", "HINT", "a)", "alpha_dir/", "run.sh*", "─", "e)"} {
+		if !strings.Contains(initialView, want) {
+			t.Errorf("expected browse view to contain %q", want)
+		}
 	}
+
+	// Toggle hidden with 'y'
 	next, _ = m.Update(keyMsg('y'))
 	m = next.(Model)
-	if !m.showHidden || len(m.entries) != 5 {
-		t.Fatalf("expected showHidden=true and 5 entries, got showHidden=%v len=%d", m.showHidden, len(m.entries))
+	if !m.showHidden || len(m.entries) != 6 {
+		t.Fatalf("expected showHidden=true and 6 entries, got showHidden=%v len=%d", m.showHidden, len(m.entries))
+	}
+	if !strings.Contains(m.View(), "HIDDEN") {
+		t.Errorf("expected HIDDEN pill in header when showHidden=true")
 	}
 
 	// Toggle hints with 'u'
-	viewWithHints := m.View()
-	if !strings.Contains(viewWithHints, "a)") {
-		t.Errorf("expected hints in View() when showHints=true")
-	}
 	next, _ = m.Update(keyMsg('u'))
 	m = next.(Model)
 	viewNoHints := m.View()
 	if strings.Contains(viewNoHints, "a)") {
-		t.Errorf("expected no hints in View() when showHints=false")
+		t.Errorf("expected no a) hint in View() when showHints=false")
 	}
 
 	// Open settings with '?'
@@ -177,8 +201,11 @@ func TestModel_TogglesAndSettingsView(t *testing.T) {
 	if m.view != viewSettings {
 		t.Fatalf("expected viewSettings after '?'")
 	}
-	if !strings.Contains(m.View(), "Settings") {
-		t.Errorf("expected Settings view to render title")
+	settingsView := m.View()
+	for _, want := range []string{"Settings", "SETTINGS", "Show hidden files", "ON", "OFF"} {
+		if !strings.Contains(settingsView, want) {
+			t.Errorf("expected settings view to contain %q", want)
+		}
 	}
 
 	// Close settings with Esc
@@ -208,7 +235,25 @@ func TestModel_EmptyDirRendersEmptyPlaceholder(t *testing.T) {
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m = next.(Model)
 
-	if !strings.Contains(m.View(), "(empty)") {
-		t.Errorf("expected empty directory view to contain '(empty)'")
+	if !strings.Contains(m.View(), "(empty directory)") {
+		t.Errorf("expected empty directory view to contain '(empty directory)'")
+	}
+}
+
+func TestLayoutHelpers(t *testing.T) {
+	if got := responsiveFrameWidth(120, 76, 44); got != 76 {
+		t.Errorf("wide terminal: want 76, got %d", got)
+	}
+	if got := responsiveFrameWidth(64, 76, 44); got != 60 {
+		t.Errorf("medium terminal: want 60, got %d", got)
+	}
+	if got := responsiveFrameWidth(30, 76, 44); got != 30 {
+		t.Errorf("narrow terminal: want 30, got %d", got)
+	}
+	if got := truncateToWidth("verylongfilename.txt", 10); got != "verylongf…" {
+		t.Errorf("truncateToWidth: want %q, got %q", "verylongf…", got)
+	}
+	if got := truncatePathLeft("~/Documents/programs/hummingbird", 16); got != "…ams/hummingbird" {
+		t.Errorf("truncatePathLeft: want %q, got %q", "…ams/hummingbird", got)
 	}
 }

@@ -54,6 +54,10 @@ func (m Model) ResultPath() string {
 	return m.currentDir
 }
 
+func (m Model) frameWidth() int {
+	return responsiveFrameWidth(m.width, defaultFrameWidth, minFrameWidth)
+}
+
 func (m *Model) reloadDir() {
 	entries, err := ReadDirEntries(m.currentDir, m.showHidden)
 	if err != nil {
@@ -136,99 +140,205 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) View() string {
+	var frame string
 	if m.view == viewSettings {
-		return m.renderSettingsView()
+		frame = m.renderSettingsView()
+	} else {
+		frame = m.renderBrowseView()
 	}
-	return m.renderBrowseView()
+
+	if m.width <= 0 || m.height <= 0 {
+		return frame
+	}
+	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, frame)
 }
 
 func (m Model) renderBrowseView() string {
+	fw := m.frameWidth()
 	height := m.height
 	if height <= 0 {
-		height = 24
-	}
-	width := m.width
-	if width <= 0 {
-		width = 80
+		height = 28
 	}
 
-	// Reserve bottom 2 lines for optional error/status line and current directory path.
-	maxContentLines := height - 2
-	if maxContentLines < 1 {
-		maxContentLines = 1
+	headerZone := m.renderHeader(fw)
+	locationZone := m.renderLocationCard(fw)
+
+	// Chrome budget: header(1) + locationCard(3) + spacers(2) + divider(1) + status(1) + footer(1) + margin(2)
+	maxEntryLines := height - 11
+	if maxEntryLines < 5 {
+		maxEntryLines = 5
+	}
+	bodyZone, overflowCount := m.renderEntries(fw, maxEntryLines)
+
+	dividerZone := renderDivider(m.styles.Divider, fw)
+	statusZone := m.renderStatusLine(fw, overflowCount)
+	footerZone := m.renderFooter(fw)
+
+	parts := []string{
+		headerZone,
+		locationZone,
+		"",
+		bodyZone,
+		"",
+		dividerZone,
+	}
+	if statusZone != "" {
+		parts = append(parts, statusZone)
+	}
+	parts = append(parts, footerZone)
+
+	assembled := lipgloss.JoinVertical(lipgloss.Left, parts...)
+	return renderFrame(m.styles.Renderer, fw, assembled)
+}
+
+func (m Model) renderHeader(frameWidth int) string {
+	dirCount, fileCount := 0, 0
+	for _, e := range m.entries {
+		if e.IsDir {
+			dirCount++
+		} else {
+			fileCount++
+		}
+	}
+
+	summary := fmt.Sprintf("  ·  %d items (%d dirs, %d files)", len(m.entries), dirCount, fileCount)
+	left := m.styles.AppTitle.Render("hummingbird") + m.styles.Muted.Render(summary)
+
+	var pills []string
+	pills = append(pills, m.styles.ModePill.Render("HINT"))
+	if m.showHidden {
+		pills = append(pills, m.styles.WarnPill.Render("HIDDEN"))
+	}
+	right := strings.Join(pills, " ")
+
+	return renderSplitLine(left, right, frameWidth)
+}
+
+func (m Model) renderLocationCard(frameWidth int) string {
+	boxInnerWidth := frameWidth - 2
+	if boxInnerWidth < 16 {
+		boxInnerWidth = 16
+	}
+	textWidth := boxInnerWidth - 4
+	if textWidth < 8 {
+		textWidth = 8
+	}
+
+	displayPath := truncatePathLeft(shortenHomePath(m.currentDir), textWidth)
+	styledPath := m.styleBreadcrumb(displayPath)
+
+	return m.styles.LocationBox.Width(boxInnerWidth).Render(styledPath)
+}
+
+func (m Model) styleBreadcrumb(path string) string {
+	idx := strings.LastIndex(path, "/")
+	if idx < 0 || idx == len(path)-1 {
+		return m.styles.PathCurrent.Render(path)
+	}
+	parent := path[:idx+1]
+	current := path[idx+1:]
+	return m.styles.PathParent.Render(parent) + m.styles.PathCurrent.Render(current)
+}
+
+func (m Model) renderEntries(frameWidth, maxLines int) (string, int) {
+	if len(m.entries) == 0 {
+		if m.errMsg != "" {
+			return "  " + m.styles.Muted.Render("(unable to read directory)"), 0
+		}
+		return "  " + m.styles.Empty.Render("(empty directory)"), 0
+	}
+
+	// Prefix is "  a)  " (6 cols) when hints are shown, or "  " (2 cols) when hidden.
+	prefixWidth := 2
+	if m.showHints {
+		prefixWidth = 6
+	}
+	maxNameWidth := frameWidth - prefixWidth
+	if maxNameWidth < 10 {
+		maxNameWidth = 10
 	}
 
 	var rows []string
-	if len(m.entries) == 0 {
-		if m.errMsg == "" {
-			rows = append(rows, m.styles.Empty.Render("(empty)"))
-		}
-	} else {
-		// Determine which entries fit vertically (grouped in blocks of 5 with a blank line between groups).
-		visible := make([]Entry, 0, len(m.entries))
-		maxNameWidth := 0
-		lineCount := 0
+	lineCount := 0
+	displayed := 0
 
-		for i, entry := range m.entries {
-			if i > 0 && i%5 == 0 {
-				lineCount++ // blank separator line
-			}
-			if lineCount >= maxContentLines {
+	for i, entry := range m.entries {
+		if i > 0 && i%5 == 0 {
+			if lineCount+2 > maxLines {
 				break
 			}
-			visible = append(visible, entry)
-			if w := lipgloss.Width(entry.DisplayName()); w > maxNameWidth {
-				maxNameWidth = w
-			}
+			rows = append(rows, "")
 			lineCount++
+		} else if lineCount >= maxLines {
+			break
 		}
 
-		for i, entry := range visible {
-			if i > 0 && i%5 == 0 {
-				rows = append(rows, "")
-			}
+		name := truncateToWidth(entry.DisplayName(), maxNameWidth)
+		styledName := m.styleEntry(entry, name)
 
-			name := entry.DisplayName()
-			var styledName string
-			switch {
-			case entry.IsBrokenSymlink:
-				styledName = m.styles.SymlinkBroken.Render(name)
-			case entry.IsDir && entry.IsSymlink:
-				styledName = m.styles.SymlinkDir.Render(name)
-			case entry.IsDir:
-				styledName = m.styles.Dir.Render(name)
-			default:
-				styledName = m.styles.File.Render(name)
+		if m.showHints {
+			badge := "    "
+			if i < len(hintKeys) {
+				badge = m.styles.KeyBadge.Render(string(hintKeys[i])+")") + "  "
 			}
-
-			// Pad name to maxNameWidth so the block aligns cleanly when centered.
-			pad := maxNameWidth - lipgloss.Width(name)
-			if pad > 0 {
-				styledName += strings.Repeat(" ", pad)
-			}
-
-			if m.showHints {
-				hint := "   "
-				if i < len(hintKeys) {
-					hint = m.styles.Hint.Render(string(hintKeys[i])+")") + " "
-				}
-				rows = append(rows, hint+styledName)
-			} else {
-				rows = append(rows, styledName)
-			}
+			rows = append(rows, "  "+badge+styledName)
+		} else {
+			rows = append(rows, "  "+styledName)
 		}
+
+		lineCount++
+		displayed++
 	}
 
-	body := strings.Join(rows, "\n")
-	mainArea := lipgloss.Place(width, maxContentLines, lipgloss.Center, lipgloss.Top, body)
+	overflow := len(m.entries) - displayed
+	return strings.Join(rows, "\n"), overflow
+}
 
-	errLine := ""
+func (m Model) styleEntry(entry Entry, name string) string {
+	switch {
+	case entry.IsBrokenSymlink:
+		return m.styles.SymlinkBroken.Render(name)
+	case entry.IsDir && entry.IsSymlink:
+		return m.styles.SymlinkDir.Render(name)
+	case entry.IsSymlink:
+		return m.styles.SymlinkFile.Render(name)
+	case entry.IsDir && entry.IsHidden:
+		return m.styles.HiddenDir.Render(name)
+	case entry.IsDir:
+		return m.styles.Dir.Render(name)
+	case entry.IsHidden:
+		return m.styles.HiddenFile.Render(name)
+	case entry.IsExecutable:
+		return m.styles.Executable.Render(name)
+	default:
+		return m.styles.File.Render(name)
+	}
+}
+
+func (m Model) renderStatusLine(frameWidth, overflow int) string {
 	if m.errMsg != "" {
-		errLine = lipgloss.PlaceHorizontal(width, lipgloss.Center, m.styles.Error.Render(m.errMsg))
+		return m.styles.Error.Render(truncateToWidth(m.errMsg, frameWidth))
 	}
+	if overflow > 0 {
+		return m.styles.Muted.Render(fmt.Sprintf("+%d more entries not shown", overflow))
+	}
+	return ""
+}
 
-	pathLine := lipgloss.PlaceHorizontal(width, lipgloss.Center, m.styles.Path.Render(m.currentDir))
-	return mainArea + "\n" + errLine + "\n" + pathLine
+func (m Model) renderFooter(frameWidth int) string {
+	parts := []string{
+		m.styles.FooterKey.Render("e)") + " Parent",
+		m.styles.FooterKey.Render("y)") + " Hidden",
+		m.styles.FooterKey.Render("u)") + " Hints",
+		m.styles.FooterKey.Render("?)") + " Settings",
+		m.styles.FooterKey.Render("q)") + " Quit",
+	}
+	raw := strings.Join(parts, "  •  ")
+	r := m.styles.Renderer
+	if r == nil {
+		r = lipgloss.DefaultRenderer()
+	}
+	return r.NewStyle().Width(frameWidth).Align(lipgloss.Left).Render(m.styles.Footer.Render(raw))
 }
 
 // openTTY opens /dev/tty so Bubble Tea renders to the user's terminal even when
