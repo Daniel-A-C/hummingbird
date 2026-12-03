@@ -38,11 +38,16 @@ type Styles struct {
 	CursorMarker  lipgloss.Style
 	CursorRow     lipgloss.Style
 	MarkBadge     lipgloss.Style
+	GitMod        lipgloss.Style
+	GitAdd        lipgloss.Style
+	GitUntracked  lipgloss.Style
+	GitDel        lipgloss.Style
 	Meta          lipgloss.Style
 	SortPill      lipgloss.Style
 
 	// Chrome, modals & feedback
-	CardBox  lipgloss.Style
+	CardBox    lipgloss.Style
+	PreviewBox lipgloss.Style
 	Divider  lipgloss.Style
 	Error    lipgloss.Style
 	Empty    lipgloss.Style
@@ -88,6 +93,10 @@ func NewStyles(r *lipgloss.Renderer) Styles {
 		CursorMarker:  r.NewStyle().Bold(true).Foreground(lipgloss.Color("#FF7CCB")),
 		CursorRow:     r.NewStyle().Background(lipgloss.Color("#2D3047")).Bold(true),
 		MarkBadge:     r.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFB86C")),
+		GitMod:        r.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFB86C")),
+		GitAdd:        r.NewStyle().Bold(true).Foreground(lipgloss.Color("#50FA7B")),
+		GitUntracked:  r.NewStyle().Bold(true).Foreground(lipgloss.Color("#8BE9FD")),
+		GitDel:        r.NewStyle().Bold(true).Foreground(lipgloss.Color("#FF5555")),
 		Meta:          r.NewStyle().Foreground(lipgloss.Color("#6272A4")),
 		SortPill:      r.NewStyle().Foreground(lipgloss.Color("#BD93F9")).Background(lipgloss.Color("#2D3047")).Padding(0, 1),
 
@@ -95,6 +104,11 @@ func NewStyles(r *lipgloss.Renderer) Styles {
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(lipgloss.Color("#4EC9B0")).
 			Padding(1, 2).
+			Align(lipgloss.Left),
+		PreviewBox: r.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(lipgloss.Color("#44475A")).
+			Padding(0, 1).
 			Align(lipgloss.Left),
 		Divider:   r.NewStyle().Foreground(lipgloss.Color("#44475A")),
 		Error:     r.NewStyle().Bold(true).Foreground(lipgloss.Color("#FF5555")),

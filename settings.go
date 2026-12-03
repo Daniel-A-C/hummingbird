@@ -7,7 +7,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-const settingsItemCount = 6
+const settingsItemCount = 7
 
 func (m *Model) toggleSettingAt(idx int) {
 	switch idx {
@@ -26,6 +26,8 @@ func (m *Model) toggleSettingAt(idx int) {
 		m.applySort()
 	case 5:
 		m.iconMode = m.iconMode.Next()
+	case 6:
+		m.previewPane = !m.previewPane
 	default:
 		return
 	}
@@ -75,6 +77,10 @@ func (m Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "i":
 		m.settingsCursor = 5
 		m.toggleSettingAt(5)
+		return m, nil
+	case "P":
+		m.settingsCursor = 6
+		m.toggleSettingAt(6)
 		return m, nil
 	case "R":
 		m.applyConfig(DefaultConfig())
@@ -129,6 +135,7 @@ func (m Model) renderSettingsView() string {
 		{"o)", "Sort by", m.styles.SortPill.Render(m.sortLabel())},
 		{"r)", "Reverse sort order", togglePill(m.sortDesc)},
 		{"i)", "File icons", iconPill},
+		{"P)", "Miller columns & preview", togglePill(m.previewPane)},
 	}
 
 	rows := make([]string, 0, len(items))

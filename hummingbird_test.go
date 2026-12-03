@@ -1162,3 +1162,95 @@ func TestSpotlight_BuildArgsAndModalFlow(t *testing.T) {
 		t.Fatalf("expected ResultPath %q, got %q", hitPath, m.ResultPath())
 	}
 }
+
+func TestPreview_DirCodeArchiveAndInspector(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "pkg")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	goFile := filepath.Join(sub, "main.go")
+	if err := os.WriteFile(goFile, []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	zipFile := filepath.Join(root, "code.zip")
+	if err := CompressArchive(zipFile, []string{sub}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Directory preview
+	dirPv := GeneratePreview(Entry{Name: "pkg", Path: sub, IsDir: true}, 10, 40)
+	if !strings.Contains(dirPv.Kind, "Directory (1 items)") || len(dirPv.Lines) == 0 || !strings.Contains(dirPv.Lines[0], "main.go") {
+		t.Fatalf("unexpected directory preview: %+v", dirPv)
+	}
+
+	// Code preview
+	codePv := GeneratePreview(Entry{Name: "main.go", Path: goFile, Ext: "go"}, 10, 40)
+	if codePv.Kind != "GO File" || len(codePv.Lines) < 2 {
+		t.Fatalf("unexpected code preview: %+v", codePv)
+	}
+
+	// Archive preview
+	arcPv := GeneratePreview(Entry{Name: "code.zip", Path: zipFile, Ext: "zip"}, 10, 40)
+	if !strings.Contains(arcPv.Kind, "Archive") || len(arcPv.Lines) == 0 {
+		t.Fatalf("unexpected archive preview: %+v", arcPv)
+	}
+
+	// CalcDirSize
+	totalBytes, fileCount := CalcDirSize(sub)
+	if fileCount != 1 || totalBytes == 0 {
+		t.Fatalf("unexpected CalcDirSize: bytes=%d files=%d", totalBytes, fileCount)
+	}
+
+	// Interactive Miller columns (P), Quick Look (w), and Inspector (I)
+	m := NewModel(root, NewStyles(nil))
+	var qlPath string
+	m.quickLookFn = func(p string) error {
+		qlPath = p
+		return nil
+	}
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+	m = next.(Model)
+
+	// 'P' toggles Miller columns + live preview
+	next, _ = m.Update(keyMsg('P'))
+	m = next.(Model)
+	if !m.previewPane {
+		t.Fatalf("expected previewPane=true after 'P'")
+	}
+	millerView := m.View()
+	if !strings.Contains(millerView, "PREVIEW") || !strings.Contains(millerView, "main.go") {
+		t.Errorf("expected PREVIEW pill and pkg's main.go preview in Miller view")
+	}
+
+	// 'w' triggers Quick Look on active entry
+	next, _ = m.Update(keyMsg('w'))
+	m = next.(Model)
+	if qlPath != sub {
+		t.Fatalf("expected Quick Look on %q, got %q", sub, qlPath)
+	}
+
+	// 'I' opens Inspector modal and returns async dirSize cmd for pkg/
+	next, cmd := m.Update(keyMsg('I'))
+	m = next.(Model)
+	if m.view != viewInspector {
+		t.Fatalf("expected viewInspector after 'I'")
+	}
+	if cmd == nil {
+		t.Fatalf("expected async CalcDirSize cmd when inspecting directory")
+	}
+	msg := cmd()
+	next, _ = m.Update(msg)
+	m = next.(Model)
+	insView := m.View()
+	if !strings.Contains(insView, "INSPECTOR") || !strings.Contains(insView, "1 files") {
+		t.Errorf("expected INSPECTOR pill and computed folder size in Inspector view")
+	}
+
+	// 'Esc' closes Inspector
+	next, _ = m.Update(specialKey(tea.KeyEsc))
+	m = next.(Model)
+	if m.view != viewBrowse {
+		t.Fatalf("expected viewBrowse after Esc from Inspector")
+	}
+}

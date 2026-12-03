@@ -19,6 +19,7 @@ const (
 	viewBrowse viewMode = iota
 	viewSettings
 	viewSearch
+	viewInspector
 )
 
 type inputMode int
@@ -40,6 +41,10 @@ type Model struct {
 	sortDesc            bool
 	foldersFirst        bool
 	iconMode            IconMode
+	previewPane         bool
+	gitStatus           map[string]string
+	inspector           inspectorState
+	quickLookFn         func(path string) error
 	config              Config
 	configPath          string
 	settingsCursor      int
@@ -99,6 +104,7 @@ func NewModelWithConfig(startDir string, cfg Config, configPath string, styles S
 		sortDesc:     cfg.SortDesc,
 		foldersFirst: cfg.FoldersFirst,
 		iconMode:     ParseIconMode(cfg.Icons),
+		previewPane:  cfg.PreviewPane,
 		config:       cfg,
 		configPath:   configPath,
 		history:      []string{startDir},
@@ -119,6 +125,7 @@ func (m Model) toConfig() Config {
 	cfg.SortBy = m.sortField.ConfigValue()
 	cfg.SortDesc = m.sortDesc
 	cfg.Icons = m.iconMode.ConfigValue()
+	cfg.PreviewPane = m.previewPane
 	return cfg
 }
 
@@ -146,6 +153,7 @@ func (m *Model) applyConfig(cfg Config) {
 	m.sortDesc = cfg.SortDesc
 	m.foldersFirst = cfg.FoldersFirst
 	m.iconMode = ParseIconMode(cfg.Icons)
+	m.previewPane = cfg.PreviewPane
 	m.reloadDir()
 }
 
@@ -163,6 +171,9 @@ func (m Model) ResultPath() string {
 }
 
 func (m Model) frameWidth() int {
+	if m.previewPane && m.view == viewBrowse {
+		return responsiveFrameWidth(m.width, 128, minFrameWidth)
+	}
 	return responsiveFrameWidth(m.width, defaultFrameWidth, minFrameWidth)
 }
 
@@ -272,6 +283,7 @@ func (m *Model) reloadDir() {
 		return
 	}
 	m.allEntries = entries
+	m.gitStatus = LoadGitStatus(m.currentDir)
 	m.errMsg = ""
 	m.applySort()
 }
@@ -284,6 +296,7 @@ func (m *Model) loadDir(dir string) bool {
 	}
 	m.currentDir = dir
 	m.allEntries = entries
+	m.gitStatus = LoadGitStatus(dir)
 	m.filterQuery = ""
 	m.page = 0
 	m.cursor = 0
@@ -409,12 +422,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case spotlightResultsMsg:
 		return m.handleSpotlightResults(msg)
 
+	case dirSizeMsg:
+		return m.handleDirSizeMsg(msg)
+
 	case tea.KeyMsg:
 		if m.view == viewSettings {
 			return m.updateSettings(msg)
 		}
 		if m.view == viewSearch {
 			return m.updateSearch(msg)
+		}
+		if m.view == viewInspector {
+			return m.updateInspector(msg)
 		}
 		if m.promptKind != promptNone {
 			return m.updatePrompt(msg)
@@ -482,6 +501,16 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "i":
 		m.iconMode = m.iconMode.Next()
 		return m, nil
+	case "P":
+		m.previewPane = !m.previewPane
+		return m, nil
+	case "I":
+		return m, m.openInspector()
+	case "w":
+		if entry, ok := m.activePreviewEntry(); ok {
+			m.triggerQuickLook(entry.Path)
+		}
+		return m, nil
 	case "~":
 		m.goHome()
 		return m, nil
@@ -518,6 +547,11 @@ func (m Model) updateHintMode(key string) (tea.Model, tea.Cmd) {
 	case "y":
 		m.showHidden = !m.showHidden
 		m.reloadDir()
+		return m, nil
+	case " ":
+		if entry, ok := m.activePreviewEntry(); ok {
+			m.triggerQuickLook(entry.Path)
+		}
 		return m, nil
 	case "up":
 		m.mode = modeCursor
@@ -653,6 +687,8 @@ func (m Model) View() string {
 		frame = m.renderSettingsView()
 	case viewSearch:
 		frame = m.renderSearchView()
+	case viewInspector:
+		frame = m.renderInspectorView()
 	default:
 		frame = m.renderBrowseView()
 	}
@@ -668,7 +704,12 @@ func (m Model) renderBrowseView() string {
 
 	headerZone := m.renderHeader(fw)
 	locationZone := m.renderLocationCard(fw)
-	bodyZone := m.renderEntries(fw)
+	var bodyZone string
+	if m.previewPane {
+		bodyZone = m.renderMillerBody(fw)
+	} else {
+		bodyZone = m.renderEntries(fw)
+	}
 	dividerZone := renderDivider(m.styles.Divider, fw)
 	statusZone := m.renderStatusLine(fw)
 	footerZone := m.renderFooter(fw)
@@ -720,6 +761,9 @@ func (m Model) renderHeader(frameWidth int) string {
 		pills = append(pills, m.styles.CursorPill.Render("CURSOR"))
 	} else {
 		pills = append(pills, m.styles.ModePill.Render("HINT"))
+	}
+	if m.previewPane {
+		pills = append(pills, m.styles.PagePill.Render("PREVIEW"))
 	}
 	if m.filterQuery != "" {
 		pills = append(pills, m.styles.ActivePill.Render("FILTER: "+truncateToWidth(m.filterQuery, 12)))
@@ -829,6 +873,11 @@ func (m Model) renderEntries(frameWidth int) string {
 		name := truncateToWidth(entry.DisplayName(), maxNameWidth)
 		styledName := m.styleEntry(entry, name)
 
+		gitSuffix := ""
+		if badge := m.gitStatus[entry.Name]; badge != "" {
+			gitSuffix = " " + m.styleGitBadge(badge)
+		}
+
 		var left string
 		if m.showHints {
 			badge := "    "
@@ -840,9 +889,9 @@ func (m Model) renderEntries(frameWidth int) string {
 					badge = m.styles.KeyBadge.Render(badgeStr) + "  "
 				}
 			}
-			left = lead + badge + iconPrefix + styledName
+			left = lead + badge + iconPrefix + styledName + gitSuffix
 		} else {
-			left = lead + iconPrefix + styledName
+			left = lead + iconPrefix + styledName + gitSuffix
 		}
 
 		row := left
@@ -860,6 +909,19 @@ func (m Model) renderEntries(frameWidth int) string {
 	}
 
 	return strings.Join(rows, "\n")
+}
+
+func (m Model) styleGitBadge(badge string) string {
+	switch badge {
+	case "A":
+		return m.styles.GitAdd.Render(badge)
+	case "?":
+		return m.styles.GitUntracked.Render(badge)
+	case "D", "!":
+		return m.styles.GitDel.Render(badge)
+	default:
+		return m.styles.GitMod.Render(badge)
+	}
 }
 
 func (m Model) styleEntry(entry Entry, name string) string {
