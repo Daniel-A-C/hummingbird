@@ -41,6 +41,12 @@ type Model struct {
 	settingsCursor int
 	settingsStatus string
 	settingsErr    string
+	promptKind     promptKind
+	promptText     []rune
+	promptPos      int
+	promptTarget   Entry
+	statusMsg      string
+	trashFn        func(string) error
 	history        []string
 	historyIdx     int
 	prevDir        string
@@ -363,10 +369,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.clampPagination()
 		return m, nil
 
+	case bulkRenameDoneMsg:
+		return m.handleBulkRenameDone(msg)
+
 	case tea.KeyMsg:
 		if m.view == viewSettings {
 			return m.updateSettings(msg)
 		}
+		if m.promptKind != promptNone {
+			return m.updatePrompt(msg)
+		}
+		m.statusMsg = ""
 		return m.updateBrowse(msg)
 	}
 	return m, nil
@@ -500,6 +513,22 @@ func (m Model) updateCursorMode(key string) (tea.Model, tea.Cmd) {
 	case "y", ".":
 		m.showHidden = !m.showHidden
 		m.reloadDir()
+	case "n":
+		m.openPrompt(promptNewFile, "", 0, Entry{})
+	case "N":
+		m.openPrompt(promptNewDir, "", 0, Entry{})
+	case "c", "f2":
+		if m.cursor >= 0 && m.cursor < len(m.entries) {
+			entry := m.entries[m.cursor]
+			m.openPrompt(promptRename, entry.Name, RenameStemLen(entry.Name, entry.IsDir), entry)
+		}
+	case "B":
+		return m.startBulkRename()
+	case "d", "delete":
+		if m.cursor >= 0 && m.cursor < len(m.entries) {
+			entry := m.entries[m.cursor]
+			m.openPrompt(promptConfirmTrash, "", 0, entry)
+		}
 	}
 	return m, nil
 }
@@ -720,21 +749,41 @@ func (m Model) styleEntry(entry Entry, name string) string {
 }
 
 func (m Model) renderStatusLine(frameWidth int) string {
+	if m.promptKind != promptNone {
+		return m.renderPromptLine(frameWidth)
+	}
 	if m.errMsg != "" {
 		return m.styles.Error.Render(truncateToWidth(m.errMsg, frameWidth))
+	}
+	if m.statusMsg != "" {
+		return m.styles.ActivePill.Render("✓") + " " + m.styles.Muted.Render(truncateToWidth(m.statusMsg, frameWidth-4))
 	}
 	return ""
 }
 
 func (m Model) renderFooter(frameWidth int) string {
 	var parts []string
-	if m.mode == modeCursor {
+	if m.promptKind != promptNone {
+		if m.promptKind == promptConfirmTrash {
+			parts = []string{
+				m.styles.FooterKey.Render("y/Enter)") + " Move to Trash",
+				m.styles.FooterKey.Render("n/Esc)") + " Cancel",
+			}
+		} else {
+			parts = []string{
+				m.styles.FooterKey.Render("Enter)") + " Confirm",
+				m.styles.FooterKey.Render("←/→)") + " Cursor",
+				m.styles.FooterKey.Render("Esc)") + " Cancel",
+			}
+		}
+	} else if m.mode == modeCursor {
 		parts = []string{
 			m.styles.FooterKey.Render("Tab)") + " Hints",
-			m.styles.FooterKey.Render("↑/↓/j/k)") + " Move",
+			m.styles.FooterKey.Render("n/N)") + " New",
+			m.styles.FooterKey.Render("c/B)") + " Rename",
+			m.styles.FooterKey.Render("d)") + " Trash",
 			m.styles.FooterKey.Render("Enter/l)") + " Open",
 			m.styles.FooterKey.Render("h/e)") + " Parent",
-			m.styles.FooterKey.Render("o/r)") + " Sort",
 		}
 		if m.totalPages() > 1 {
 			parts = append(parts, m.styles.FooterKey.Render("[/])")+" Page")

@@ -675,3 +675,159 @@ func TestModel_InteractiveSettingsPersistsAndResets(t *testing.T) {
 		t.Errorf("expected persisted show_hints=true after reset")
 	}
 }
+
+func TestFileOps_StemCreateRenameAndBulkSwap(t *testing.T) {
+	if got := RenameStemLen("report.pdf", false); got != 6 {
+		t.Errorf("report.pdf stem len: want 6, got %d", got)
+	}
+	if got := RenameStemLen("archive.tar.gz", false); got != 11 {
+		t.Errorf("archive.tar.gz stem len: want 11, got %d", got)
+	}
+	if got := RenameStemLen(".gitignore", false); got != 10 {
+		t.Errorf(".gitignore stem len: want 10, got %d", got)
+	}
+	if got := RenameStemLen("v1.0", true); got != 4 {
+		t.Errorf("dir v1.0 stem len: want 4, got %d", got)
+	}
+
+	root := t.TempDir()
+
+	// Create nested file
+	createdFile, err := CreatePath(root, "src/ui/button.go", false)
+	if err != nil {
+		t.Fatalf("CreatePath nested file failed: %v", err)
+	}
+	if info, err := os.Stat(createdFile); err != nil || info.IsDir() {
+		t.Fatalf("expected regular file at %s", createdFile)
+	}
+
+	// Duplicate file fails safely
+	if _, err := CreatePath(root, "src/ui/button.go", false); err == nil {
+		t.Errorf("expected error when creating existing file")
+	}
+
+	// Create nested dir via trailing slash
+	createdDir, err := CreatePath(root, "docs/api/", false)
+	if err != nil {
+		t.Fatalf("CreatePath nested dir failed: %v", err)
+	}
+	if info, err := os.Stat(createdDir); err != nil || !info.IsDir() {
+		t.Fatalf("expected directory at %s", createdDir)
+	}
+
+	// Single rename
+	renamed, err := RenamePath(createdFile, "btn.go")
+	if err != nil {
+		t.Fatalf("RenamePath failed: %v", err)
+	}
+	if filepath.Base(renamed) != "btn.go" {
+		t.Fatalf("expected renamed base 'btn.go', got %q", filepath.Base(renamed))
+	}
+
+	// Bulk rename cyclic swap (a.txt <-> b.txt)
+	swapDir := t.TempDir()
+	pathA := filepath.Join(swapDir, "a.txt")
+	pathB := filepath.Join(swapDir, "b.txt")
+	if err := os.WriteFile(pathA, []byte("AAA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pathB, []byte("BBB"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := ReadDirEntries(swapDir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops, err := PlanBulkRenames(swapDir, entries, []string{"b.txt", "a.txt"})
+	if err != nil {
+		t.Fatalf("PlanBulkRenames failed: %v", err)
+	}
+	if err := ApplyBulkRenames(ops); err != nil {
+		t.Fatalf("ApplyBulkRenames swap failed: %v", err)
+	}
+	dataA, _ := os.ReadFile(pathA)
+	dataB, _ := os.ReadFile(pathB)
+	if string(dataA) != "BBB" || string(dataB) != "AAA" {
+		t.Fatalf("expected swapped contents, got a=%q b=%q", string(dataA), string(dataB))
+	}
+
+	// Line count mismatch aborts safely
+	if _, err := PlanBulkRenames(swapDir, entries, []string{"only_one.txt"}); err == nil {
+		t.Errorf("expected error on bulk rename line count mismatch")
+	}
+}
+
+func typeString(m Model, s string) Model {
+	for _, r := range s {
+		next, _ := m.Update(keyMsg(r))
+		m = next.(Model)
+	}
+	return m
+}
+
+func TestModel_CursorModeFileOpsPrompts(t *testing.T) {
+	root := setupTestDir(t)
+	m := NewModel(root, NewStyles(nil))
+	var trashed []string
+	m.trashFn = func(p string) error {
+		trashed = append(trashed, p)
+		return os.RemoveAll(p)
+	}
+
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = next.(Model)
+
+	// Switch to Cursor Mode
+	next, _ = m.Update(specialKey(tea.KeyTab))
+	m = next.(Model)
+
+	// 'n' creates a new nested file
+	next, _ = m.Update(keyMsg('n'))
+	m = next.(Model)
+	if m.promptKind != promptNewFile {
+		t.Fatalf("expected promptNewFile after 'n'")
+	}
+	m = typeString(m, "notes/todo.md")
+	next, _ = m.Update(specialKey(tea.KeyEnter))
+	m = next.(Model)
+	if _, err := os.Stat(filepath.Join(root, "notes/todo.md")); err != nil {
+		t.Fatalf("expected notes/todo.md to be created: %v", err)
+	}
+
+	// Select beta.txt and press 'c' to rename with cursor before ".txt"
+	m.selectEntryByPath(filepath.Join(root, "beta.txt"))
+	next, _ = m.Update(keyMsg('c'))
+	m = next.(Model)
+	if m.promptKind != promptRename || m.promptPos != 4 {
+		t.Fatalf("expected promptRename with cursor at 4 (before .txt), got kind=%v pos=%d", m.promptKind, m.promptPos)
+	}
+	m = typeString(m, "_v2")
+	next, _ = m.Update(specialKey(tea.KeyEnter))
+	m = next.(Model)
+	renamedPath := filepath.Join(root, "beta_v2.txt")
+	if _, err := os.Stat(renamedPath); err != nil {
+		t.Fatalf("expected beta_v2.txt to exist after inline rename: %v", err)
+	}
+
+	// Press 'd' to confirm Trash, then 'n' to cancel
+	m.selectEntryByPath(renamedPath)
+	next, _ = m.Update(keyMsg('d'))
+	m = next.(Model)
+	if m.promptKind != promptConfirmTrash {
+		t.Fatalf("expected promptConfirmTrash after 'd'")
+	}
+	next, _ = m.Update(keyMsg('n'))
+	m = next.(Model)
+	if len(trashed) != 0 {
+		t.Fatalf("expected cancel to not trash file")
+	}
+
+	// Press 'd' then 'y' to move to Trash
+	next, _ = m.Update(keyMsg('d'))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg('y'))
+	m = next.(Model)
+	if len(trashed) != 1 || trashed[0] != renamedPath {
+		t.Fatalf("expected %q to be trashed, got %v", renamedPath, trashed)
+	}
+}
