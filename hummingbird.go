@@ -60,8 +60,13 @@ type Model struct {
 	searchPos           int
 	searchCursor        int
 	searchRespectIgnore bool
+	searchScopeDirOnly  bool
+	searchLoading       bool
+	searchErr           string
+	searchSeq           int
 	searchAllFiles      []SearchResult
 	searchResults       []SearchResult
+	spotlightFn         func(query, scopeDir string) ([]SearchResult, error)
 	statusMsg           string
 	trashFn             func(string) (string, error)
 	history             []string
@@ -401,6 +406,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case bulkRenameDoneMsg:
 		return m.handleBulkRenameDone(msg)
 
+	case spotlightResultsMsg:
+		return m.handleSpotlightResults(msg)
+
 	case tea.KeyMsg:
 		if m.view == viewSettings {
 			return m.updateSettings(msg)
@@ -439,6 +447,9 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "ctrl+g":
 		m.openSearch(searchGrep)
+		return m, nil
+	case "ctrl+s", "alt+s":
+		m.openSearch(searchSpotlight)
 		return m, nil
 	case "tab":
 		if m.mode == modeHint {
@@ -627,6 +638,8 @@ func (m Model) updateCursorMode(key string) (tea.Model, tea.Cmd) {
 		}
 	case "/":
 		m.openPrompt(promptFilter, m.filterQuery, len([]rune(m.filterQuery)), Entry{})
+	case "S":
+		m.openSearch(searchSpotlight)
 	case "u":
 		m.performUndo()
 	}

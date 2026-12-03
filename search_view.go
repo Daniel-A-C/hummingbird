@@ -14,7 +14,14 @@ type searchMode int
 const (
 	searchFuzzy searchMode = iota
 	searchGrep
+	searchSpotlight
 )
+
+type spotlightResultsMsg struct {
+	seq     int
+	results []SearchResult
+	err     error
+}
 
 func (m *Model) openSearch(sm searchMode) {
 	m.view = viewSearch
@@ -23,6 +30,9 @@ func (m *Model) openSearch(sm searchMode) {
 	m.searchPos = 0
 	m.searchCursor = 0
 	m.searchRespectIgnore = true
+	m.searchScopeDirOnly = false
+	m.searchLoading = false
+	m.searchErr = ""
 	m.errMsg = ""
 	m.statusMsg = ""
 
@@ -35,19 +45,88 @@ func (m *Model) openSearch(sm searchMode) {
 	}
 }
 
-func (m *Model) refreshSearchResults() {
-	q := string(m.searchQuery)
-	if m.searchMode == searchFuzzy {
+func (m *Model) triggerSearch() tea.Cmd {
+	q := strings.TrimSpace(string(m.searchQuery))
+	m.searchErr = ""
+
+	switch m.searchMode {
+	case searchFuzzy:
 		m.searchResults = RankFuzzyResults(m.searchAllFiles, q, 100)
-	} else {
+		if m.searchCursor >= len(m.searchResults) {
+			m.searchCursor = 0
+		}
+		return nil
+
+	case searchGrep:
 		m.searchResults = GrepFiles(m.currentDir, q, m.searchRespectIgnore, m.showHidden, maxGrepResults)
+		if m.searchCursor >= len(m.searchResults) {
+			m.searchCursor = 0
+		}
+		return nil
+
+	case searchSpotlight:
+		m.searchSeq++
+		seq := m.searchSeq
+		if q == "" {
+			m.searchResults = nil
+			m.searchCursor = 0
+			m.searchLoading = false
+			return nil
+		}
+		scopeDir := ""
+		if m.searchScopeDirOnly {
+			scopeDir = m.currentDir
+		}
+		// Injectable synchronous runner for tests.
+		if m.spotlightFn != nil {
+			res, err := m.spotlightFn(q, scopeDir)
+			m.searchLoading = false
+			if err != nil {
+				m.searchErr = err.Error()
+				m.searchResults = nil
+			} else {
+				m.searchResults = res
+				if m.searchCursor >= len(m.searchResults) {
+					m.searchCursor = 0
+				}
+			}
+			return nil
+		}
+		m.searchLoading = true
+		return func() tea.Msg {
+			res, err := SpotlightSearch(q, scopeDir, maxSpotlightResults)
+			return spotlightResultsMsg{seq: seq, results: res, err: err}
+		}
 	}
+	return nil
+}
+
+func (m Model) handleSpotlightResults(msg spotlightResultsMsg) (tea.Model, tea.Cmd) {
+	if msg.seq != m.searchSeq {
+		return m, nil
+	}
+	m.searchLoading = false
+	if msg.err != nil {
+		m.searchErr = msg.err.Error()
+		m.searchResults = nil
+		return m, nil
+	}
+	m.searchErr = ""
+	m.searchResults = msg.results
 	if m.searchCursor >= len(m.searchResults) {
 		m.searchCursor = 0
 	}
+	return m, nil
 }
 
 func (m Model) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.String() == "alt+s" {
+		if m.searchMode != searchSpotlight {
+			m.openSearch(searchSpotlight)
+		}
+		return m, nil
+	}
+
 	switch msg.Type {
 	case tea.KeyCtrlC:
 		return m, tea.Quit
@@ -84,14 +163,21 @@ func (m Model) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.openSearch(searchGrep)
 		}
 		return m, nil
+	case tea.KeyCtrlS:
+		if m.searchMode != searchSpotlight {
+			m.openSearch(searchSpotlight)
+		}
+		return m, nil
 	case tea.KeyTab:
-		// Tab (Ctrl+I) toggles .gitignore respect.
+		if m.searchMode == searchSpotlight {
+			m.searchScopeDirOnly = !m.searchScopeDirOnly
+			return m, m.triggerSearch()
+		}
 		m.searchRespectIgnore = !m.searchRespectIgnore
 		if m.searchMode == searchFuzzy {
 			m.searchAllFiles = WalkFiles(m.currentDir, m.searchRespectIgnore, m.showHidden, maxWalkFiles)
 		}
-		m.refreshSearchResults()
-		return m, nil
+		return m, m.triggerSearch()
 	case tea.KeyCtrlO:
 		// Reveal selected match inside Hummingbird (parent dir, Cursor Mode) without exiting.
 		if m.searchCursor >= 0 && m.searchCursor < len(m.searchResults) {
@@ -138,34 +224,31 @@ func (m Model) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case tea.KeyCtrlU:
 		m.searchQuery = m.searchQuery[m.searchPos:]
 		m.searchPos = 0
-		m.refreshSearchResults()
-		return m, nil
+		return m, m.triggerSearch()
 	case tea.KeyBackspace:
 		if m.searchPos > 0 {
 			m.searchQuery = append(m.searchQuery[:m.searchPos-1], m.searchQuery[m.searchPos:]...)
 			m.searchPos--
-			m.refreshSearchResults()
+			return m, m.triggerSearch()
 		}
 		return m, nil
 	case tea.KeyDelete:
 		if m.searchPos < len(m.searchQuery) {
 			m.searchQuery = append(m.searchQuery[:m.searchPos], m.searchQuery[m.searchPos+1:]...)
-			m.refreshSearchResults()
+			return m, m.triggerSearch()
 		}
 		return m, nil
 	case tea.KeySpace:
-		m.insertSearchRunes([]rune{' '})
-		return m, nil
+		return m, m.insertSearchRunes([]rune{' '})
 	case tea.KeyRunes:
-		m.insertSearchRunes(msg.Runes)
-		return m, nil
+		return m, m.insertSearchRunes(msg.Runes)
 	}
 	return m, nil
 }
 
-func (m *Model) insertSearchRunes(rs []rune) {
+func (m *Model) insertSearchRunes(rs []rune) tea.Cmd {
 	if len(rs) == 0 {
-		return
+		return nil
 	}
 	updated := make([]rune, 0, len(m.searchQuery)+len(rs))
 	updated = append(updated, m.searchQuery[:m.searchPos]...)
@@ -173,7 +256,7 @@ func (m *Model) insertSearchRunes(rs []rune) {
 	updated = append(updated, m.searchQuery[m.searchPos:]...)
 	m.searchQuery = updated
 	m.searchPos += len(rs)
-	m.refreshSearchResults()
+	return m.triggerSearch()
 }
 
 func (m Model) renderSearchView() string {
@@ -181,19 +264,41 @@ func (m Model) renderSearchView() string {
 
 	title := "Fuzzy Find"
 	modeBadge := "FIND"
-	if m.searchMode == searchGrep {
+	promptPrefix := "❯ "
+	switch m.searchMode {
+	case searchGrep:
 		title = "Content Search"
 		modeBadge = "GREP"
+		promptPrefix = "grep ❯ "
+	case searchSpotlight:
+		title = "Spotlight"
+		modeBadge = "SPOTLIGHT"
+		promptPrefix = "spotlight ❯ "
 	}
 
-	ignPill := m.styles.ActivePill.Render("IGN: ON")
-	if !m.searchRespectIgnore {
-		ignPill = m.styles.WarnPill.Render("IGN: OFF")
+	var togglePill string
+	if m.searchMode == searchSpotlight {
+		if m.searchScopeDirOnly {
+			togglePill = m.styles.PagePill.Render("SCOPE: DIR")
+		} else {
+			togglePill = m.styles.ActivePill.Render("SCOPE: ALL")
+		}
+	} else {
+		if m.searchRespectIgnore {
+			togglePill = m.styles.ActivePill.Render("IGN: ON")
+		} else {
+			togglePill = m.styles.WarnPill.Render("IGN: OFF")
+		}
+	}
+
+	countLabel := fmt.Sprintf("(%d matches)", len(m.searchResults))
+	if m.searchLoading {
+		countLabel = "(searching…)"
 	}
 
 	header := renderSplitLine(
-		m.styles.AppTitle.Render("hummingbird")+m.styles.Muted.Render(fmt.Sprintf("  ·  %s (%d matches)", title, len(m.searchResults))),
-		ignPill+" "+m.styles.ModePill.Render(modeBadge),
+		m.styles.AppTitle.Render("hummingbird")+m.styles.Muted.Render(fmt.Sprintf("  ·  %s %s", title, countLabel)),
+		togglePill+" "+m.styles.ModePill.Render(modeBadge),
 		fw,
 	)
 
@@ -203,10 +308,6 @@ func (m Model) renderSearchView() string {
 	}
 	before := string(m.searchQuery[:m.searchPos])
 	after := string(m.searchQuery[m.searchPos:])
-	promptPrefix := "❯ "
-	if m.searchMode == searchGrep {
-		promptPrefix = "grep ❯ "
-	}
 	inputLine := m.styles.KeyBadge.Render(promptPrefix) +
 		m.styles.File.Render(before) +
 		m.styles.CursorMarker.Render("▏") +
@@ -219,14 +320,21 @@ func (m Model) renderSearchView() string {
 	}
 
 	var rows []string
-	if len(m.searchResults) == 0 {
-		if m.searchMode == searchGrep && strings.TrimSpace(string(m.searchQuery)) == "" {
+	if m.searchErr != "" {
+		rows = append(rows, "  "+m.styles.Error.Render(truncateToWidth(m.searchErr, fw-2)))
+	} else if len(m.searchResults) == 0 {
+		qEmpty := strings.TrimSpace(string(m.searchQuery)) == ""
+		switch {
+		case m.searchLoading:
+			rows = append(rows, "  "+m.styles.Empty.Render("Searching Spotlight index…"))
+		case m.searchMode == searchGrep && qEmpty:
 			rows = append(rows, "  "+m.styles.Empty.Render("Type to search file contents…"))
-		} else {
+		case m.searchMode == searchSpotlight && qEmpty:
+			rows = append(rows, "  "+m.styles.Empty.Render("Try: report, kind:pdf, tag:Work, name:invoice"))
+		default:
 			rows = append(rows, "  "+m.styles.Empty.Render("(no matches)"))
 		}
 	} else {
-		// Sliding window centered on searchCursor
 		start := 0
 		if m.searchCursor >= maxRows {
 			start = m.searchCursor - maxRows + 1
@@ -279,10 +387,14 @@ func (m Model) renderSearchView() string {
 	}
 
 	divider := renderDivider(m.styles.Divider, fw)
+	tabLabel := "Gitignore"
+	if m.searchMode == searchSpotlight {
+		tabLabel = "Scope"
+	}
 	footer := m.styles.Footer.Render(
 		m.styles.FooterKey.Render("Enter)") + " Open  •  " +
 			m.styles.FooterKey.Render("Ctrl+O)") + " Reveal  •  " +
-			m.styles.FooterKey.Render("Tab)") + " Gitignore  •  " +
+			m.styles.FooterKey.Render("Tab)") + " " + tabLabel + "  •  " +
 			m.styles.FooterKey.Render("Esc)") + " Back",
 	)
 

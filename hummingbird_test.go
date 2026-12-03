@@ -1082,3 +1082,83 @@ func TestSearch_FuzzyFindGitignoreAndGrepLineJump(t *testing.T) {
 		t.Fatalf("expected ResultPath %q, got %q", want, m.ResultPath())
 	}
 }
+
+func TestSpotlight_BuildArgsAndModalFlow(t *testing.T) {
+	// Plain query passes straight through
+	args, ok := BuildSpotlightArgs("annual report", "")
+	if !ok || len(args) != 1 || args[0] != "annual report" {
+		t.Fatalf("plain spotlight args mismatch: ok=%v args=%v", ok, args)
+	}
+
+	// Structured kind: + tag: + text + scopeDir
+	args, ok = BuildSpotlightArgs("kind:pdf tag:Work budget", "/Users/me/Docs")
+	if !ok || len(args) != 3 || args[0] != "-onlyin" || args[1] != "/Users/me/Docs" {
+		t.Fatalf("scoped spotlight args mismatch: ok=%v args=%v", ok, args)
+	}
+	pred := args[2]
+	for _, want := range []string{`com.adobe.pdf`, `kMDItemUserTags == "*Work*"cd`, `budget`} {
+		if !strings.Contains(pred, want) {
+			t.Errorf("expected Spotlight predicate %q to contain %q", pred, want)
+		}
+	}
+
+	// Modal flow with injectable spotlightFn
+	root := t.TempDir()
+	hitPath := filepath.Join(root, "report.pdf")
+	if err := os.WriteFile(hitPath, []byte("%PDF"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var lastScope string
+	m := NewModel(root, NewStyles(nil))
+	m.spotlightFn = func(query, scopeDir string) ([]SearchResult, error) {
+		lastScope = scopeDir
+		return []SearchResult{{Path: hitPath, RelPath: "~/report.pdf"}}, nil
+	}
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = next.(Model)
+
+	// Open Spotlight with Ctrl+S
+	next, _ = m.Update(specialKey(tea.KeyCtrlS))
+	m = next.(Model)
+	if m.view != viewSearch || m.searchMode != searchSpotlight {
+		t.Fatalf("expected searchSpotlight view after Ctrl+S")
+	}
+
+	// Type query -> system-wide scope ("")
+	m = typeString(m, "kind:pdf")
+	if lastScope != "" {
+		t.Fatalf("expected initial system-wide scope \"\", got %q", lastScope)
+	}
+	view := m.View()
+	if !strings.Contains(view, "SPOTLIGHT") || !strings.Contains(view, "SCOPE: ALL") {
+		t.Errorf("expected SPOTLIGHT and SCOPE: ALL pills in header")
+	}
+
+	// Tab switches to current-dir scope
+	next, _ = m.Update(specialKey(tea.KeyTab))
+	m = next.(Model)
+	if !m.searchScopeDirOnly || lastScope != root {
+		t.Fatalf("expected Tab to switch to dir scope %q, got scopeDirOnly=%v lastScope=%q", root, m.searchScopeDirOnly, lastScope)
+	}
+	if !strings.Contains(m.View(), "SCOPE: DIR") {
+		t.Errorf("expected SCOPE: DIR pill after Tab")
+	}
+
+	// Stale async result with outdated seq is ignored
+	next, _ = m.Update(spotlightResultsMsg{seq: m.searchSeq - 1, results: nil})
+	m = next.(Model)
+	if len(m.searchResults) != 1 {
+		t.Fatalf("expected stale spotlightResultsMsg to be ignored")
+	}
+
+	// Enter selects report.pdf and quits
+	next, cmd := m.Update(specialKey(tea.KeyEnter))
+	if cmd == nil {
+		t.Fatalf("expected tea.Quit on Enter in Spotlight modal")
+	}
+	m = next.(Model)
+	if m.ResultPath() != hitPath {
+		t.Fatalf("expected ResultPath %q, got %q", hitPath, m.ResultPath())
+	}
+}
