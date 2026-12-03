@@ -167,6 +167,15 @@ func BuildSidebarPlaces(bookmarks []string, frecency *FrecencyStore) []Place {
 	}
 	addIfExists("Applications", "/Applications", "Favorites")
 
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, cp := range DiscoverLocalCloudPlaces(home) {
+			if !seen[cp.Path] {
+				seen[cp.Path] = true
+				places = append(places, cp)
+			}
+		}
+	}
+
 	for _, bm := range bookmarks {
 		expanded := filepath.Clean(expandHomePath(bm))
 		label := filepath.Base(expanded)

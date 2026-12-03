@@ -70,6 +70,7 @@ type Entry struct {
 	IsDir           bool
 	IsExecutable    bool
 	IsHidden        bool
+	IsCloudOnly     bool
 	IsSymlink       bool
 	IsBrokenSymlink bool
 }
@@ -77,6 +78,8 @@ type Entry struct {
 // DisplayName returns the formatted name shown in the directory list.
 func (e Entry) DisplayName() string {
 	switch {
+	case e.IsCloudOnly:
+		return e.Name + " ☁"
 	case e.IsDir && e.IsSymlink:
 		return e.Name + "/ →"
 	case e.IsDir:
@@ -154,13 +157,19 @@ func ReadDirEntries(dir string, showHidden bool) ([]Entry, error) {
 
 	entries := make([]Entry, 0, len(dirEntries))
 	for _, de := range dirEntries {
-		name := de.Name()
+		rawName := de.Name()
+		name := rawName
+		isCloudOnly := false
+		if realName, ok := ParseICloudPlaceholder(rawName); ok {
+			isCloudOnly = true
+			name = realName
+		}
 		isHidden := strings.HasPrefix(name, ".")
 		if !showHidden && isHidden {
 			continue
 		}
 
-		fullPath := filepath.Join(dir, name)
+		fullPath := filepath.Join(dir, rawName)
 		isSymlink := de.Type()&os.ModeSymlink != 0
 		isDir := de.IsDir()
 		isExecutable := false
@@ -207,6 +216,7 @@ func ReadDirEntries(dir string, showHidden bool) ([]Entry, error) {
 			IsDir:           isDir,
 			IsExecutable:    isExecutable,
 			IsHidden:        isHidden,
+			IsCloudOnly:     isCloudOnly,
 			IsSymlink:       isSymlink,
 			IsBrokenSymlink: isBroken,
 		})

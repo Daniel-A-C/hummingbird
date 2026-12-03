@@ -58,6 +58,8 @@ type Model struct {
 	revealFn            func(path string) error
 	copyPathFn          func(text string) error
 	copyFileFn          func(path string) error
+	cloudDownloadFn     func(path string) error
+	cloudEvictFn        func(path string) error
 	config              Config
 	configPath          string
 	settingsCursor      int
@@ -798,6 +800,34 @@ func (m Model) updateCursorMode(key string) (tea.Model, tea.Cmd) {
 		m.openSearch(searchSpotlight)
 	case "m":
 		m.toggleBookmarkCurrentDir()
+	case "D":
+		if m.cursor >= 0 && m.cursor < len(m.entries) {
+			entry := m.entries[m.cursor]
+			fn := m.cloudDownloadFn
+			if fn == nil {
+				fn = DownloadCloudFile
+			}
+			if err := fn(entry.Path); err != nil {
+				m.errMsg = fmt.Sprintf("Cloud download failed: %v", err)
+			} else {
+				m.reloadDir()
+				m.statusMsg = fmt.Sprintf("Triggered download for %q", entry.Name)
+			}
+		}
+	case "K":
+		if m.cursor >= 0 && m.cursor < len(m.entries) {
+			entry := m.entries[m.cursor]
+			fn := m.cloudEvictFn
+			if fn == nil {
+				fn = EvictCloudFile
+			}
+			if err := fn(entry.Path); err != nil {
+				m.errMsg = fmt.Sprintf("Cloud evict failed: %v", err)
+			} else {
+				m.reloadDir()
+				m.statusMsg = fmt.Sprintf("Evicted local copy of %q", entry.Name)
+			}
+		}
 	case "u":
 		m.performUndo()
 	}
@@ -1085,6 +1115,8 @@ func (m Model) styleGitBadge(badge string) string {
 
 func (m Model) styleEntry(entry Entry, name string) string {
 	switch {
+	case entry.IsCloudOnly:
+		return m.styles.CloudOnly.Render(name)
 	case entry.IsBrokenSymlink:
 		return m.styles.SymlinkBroken.Render(name)
 	case entry.IsDir && entry.IsSymlink:

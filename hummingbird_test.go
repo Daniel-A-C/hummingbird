@@ -1347,3 +1347,65 @@ func TestSidebar_FrecencyBookmarksMacOSAndTabs(t *testing.T) {
 		t.Fatalf("expected Ctrl+W to close tab and disable dualPane, got tabs=%d dual=%v", len(m.tabs), m.dualPane)
 	}
 }
+
+func TestCloud_DiscoveryPlaceholdersAndBrctlActions(t *testing.T) {
+	fakeHome := t.TempDir()
+	icloudDir := filepath.Join(fakeHome, "Library", "Mobile Documents", "com~apple~CloudDocs")
+	gdriveDir := filepath.Join(fakeHome, "Library", "CloudStorage", "GoogleDrive-dan@gmail.com")
+	onedriveDir := filepath.Join(fakeHome, "Library", "CloudStorage", "OneDrive-Work")
+	dropboxDir := filepath.Join(fakeHome, "Dropbox")
+	for _, d := range []string{icloudDir, gdriveDir, onedriveDir, dropboxDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	places := DiscoverLocalCloudPlaces(fakeHome)
+	if len(places) != 4 {
+		t.Fatalf("expected 4 discovered cloud places, got %d: %+v", len(places), places)
+	}
+	labels := make(map[string]bool)
+	for _, pl := range places {
+		if pl.Section != "Cloud" {
+			t.Errorf("expected section 'Cloud', got %q", pl.Section)
+		}
+		labels[pl.Label] = true
+	}
+	for _, want := range []string{"iCloud Drive", "GDrive (dan)", "OneDrive (Work)", "Dropbox"} {
+		if !labels[want] {
+			t.Errorf("expected cloud label %q in %+v", want, places)
+		}
+	}
+
+	// .icloud placeholder detection & display even when showHidden=false
+	placeholder := filepath.Join(icloudDir, ".Budget.xlsx.icloud")
+	if err := os.WriteFile(placeholder, []byte("plist"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := ReadDirEntries(icloudDir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || !entries[0].IsCloudOnly || entries[0].Name != "Budget.xlsx" || entries[0].DisplayName() != "Budget.xlsx ☁" {
+		t.Fatalf("unexpected .icloud placeholder entry: %+v", entries)
+	}
+
+	// Interactive 'D' (download) and 'K' (evict) in Cursor Mode
+	m := NewModel(icloudDir, NewStyles(nil))
+	var downloaded, evicted string
+	m.cloudDownloadFn = func(p string) error { downloaded = p; return nil }
+	m.cloudEvictFn = func(p string) error { evicted = p; return nil }
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = next.(Model)
+
+	next, _ = m.Update(specialKey(tea.KeyTab))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg('D'))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg('K'))
+	m = next.(Model)
+
+	if downloaded != placeholder || evicted != placeholder {
+		t.Fatalf("expected brctl hooks on %q, got download=%q evict=%q", placeholder, downloaded, evicted)
+	}
+}

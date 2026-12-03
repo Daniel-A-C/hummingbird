@@ -34,6 +34,7 @@ type Styles struct {
 	SymlinkBroken lipgloss.Style
 	HiddenDir     lipgloss.Style
 	HiddenFile    lipgloss.Style
+	CloudOnly     lipgloss.Style
 	KeyBadge      lipgloss.Style
 	CursorMarker  lipgloss.Style
 	CursorRow     lipgloss.Style
@@ -89,6 +90,7 @@ func NewStyles(r *lipgloss.Renderer) Styles {
 		SymlinkBroken: r.NewStyle().Italic(true).Foreground(lipgloss.Color("#FF5555")),
 		HiddenDir:     r.NewStyle().Bold(true).Foreground(lipgloss.Color("#8E95B4")),
 		HiddenFile:    r.NewStyle().Foreground(lipgloss.Color("#8E95B4")),
+		CloudOnly:     r.NewStyle().Italic(true).Foreground(lipgloss.Color("#8BE9FD")),
 		KeyBadge:      r.NewStyle().Bold(true).Foreground(lipgloss.Color("#4EC9B0")),
 		CursorMarker:  r.NewStyle().Bold(true).Foreground(lipgloss.Color("#FF7CCB")),
 		CursorRow:     r.NewStyle().Background(lipgloss.Color("#2D3047")).Bold(true),
