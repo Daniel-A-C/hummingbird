@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -137,8 +138,8 @@ func TestModel_NavigateDirAndSymlinkAndUp(t *testing.T) {
 		t.Fatalf("expected currentDir to return to %s, got %s", root, m.currentDir)
 	}
 
-	// Index 2 ('d') is link_to_dir (symlink to directory)
-	next, cmd = m.Update(keyMsg('d'))
+	// Folders-first default: index 0 ('a') is alpha_dir, index 1 ('s') is link_to_dir
+	next, cmd = m.Update(keyMsg('s'))
 	if cmd != nil {
 		t.Fatalf("expected nil cmd when entering symlinked directory, got %v", cmd)
 	}
@@ -152,8 +153,8 @@ func TestModel_SelectFileQuitsWithPath(t *testing.T) {
 	root := setupTestDir(t)
 	m := NewModel(root, NewStyles(nil))
 
-	// Index 1 ('s') is beta.txt
-	next, cmd := m.Update(keyMsg('s'))
+	// Folders-first default: alpha_dir (a), link_to_dir (s), beta.txt (d)
+	next, cmd := m.Update(keyMsg('d'))
 	if cmd == nil {
 		t.Fatalf("expected tea.Quit cmd when selecting a file")
 	}
@@ -392,5 +393,178 @@ func TestModel_ShortTerminalAdaptsPageSize(t *testing.T) {
 	}
 	if m.totalPages() != 2 {
 		t.Fatalf("expected 2 pages for 20 items at pageSize 11, got %d", m.totalPages())
+	}
+}
+
+func TestFormatHelpers(t *testing.T) {
+	if got := FormatSize(0, true); got != "--" {
+		t.Errorf("dir size: want '--', got %q", got)
+	}
+	if got := FormatSize(512, false); got != "512 B" {
+		t.Errorf("bytes: want '512 B', got %q", got)
+	}
+	if got := FormatSize(1536, false); got != "1.5 KB" {
+		t.Errorf("KB: want '1.5 KB', got %q", got)
+	}
+	if got := FormatSize(2*1024*1024, false); got != "2.0 MB" {
+		t.Errorf("MB: want '2.0 MB', got %q", got)
+	}
+
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	if got := FormatRelativeTime(now.Add(-20*time.Second), now); got != "now" {
+		t.Errorf("seconds ago: want 'now', got %q", got)
+	}
+	if got := FormatRelativeTime(now.Add(-15*time.Minute), now); got != "15m" {
+		t.Errorf("minutes ago: want '15m', got %q", got)
+	}
+	if got := FormatRelativeTime(now.Add(-5*time.Hour), now); got != "5h" {
+		t.Errorf("hours ago: want '5h', got %q", got)
+	}
+	if got := FormatRelativeTime(now.Add(-4*24*time.Hour), now); got != "4d" {
+		t.Errorf("days ago: want '4d', got %q", got)
+	}
+	if got := FormatRelativeTime(now.Add(-60*24*time.Hour), now); got != "Oct 04" {
+		t.Errorf("months ago: want 'Oct 04', got %q", got)
+	}
+	if got := FormatRelativeTime(now.Add(-400*24*time.Hour), now); got != "2025" {
+		t.Errorf("years ago: want '2025', got %q", got)
+	}
+}
+
+func TestSortingAndIcons(t *testing.T) {
+	now := time.Now()
+	entries := []Entry{
+		{Name: "b.txt", Ext: "txt", Size: 500, ModTime: now.Add(-2 * time.Hour)},
+		{Name: "z_dir", IsDir: true, ModTime: now.Add(-10 * time.Hour)},
+		{Name: "a.go", Ext: "go", Size: 2048, ModTime: now.Add(-5 * time.Minute)},
+	}
+
+	// Default: Name asc, folders first
+	SortEntries(entries, sortName, false, true)
+	if entries[0].Name != "z_dir" || entries[1].Name != "a.go" || entries[2].Name != "b.txt" {
+		t.Fatalf("folders-first name sort failed: %+v", entries)
+	}
+
+	// Folders-first off, Size desc
+	SortEntries(entries, sortSize, true, false)
+	if entries[0].Name != "a.go" || entries[1].Name != "b.txt" {
+		t.Fatalf("size desc sort failed: %+v", entries)
+	}
+
+	// Modified desc, folders first
+	SortEntries(entries, sortModified, true, true)
+	if entries[0].Name != "z_dir" || entries[1].Name != "a.go" || entries[2].Name != "b.txt" {
+		t.Fatalf("modified desc sort failed: %+v", entries)
+	}
+
+	// Kind asc, folders first
+	SortEntries(entries, sortKind, false, true)
+	if entries[0].Name != "z_dir" || entries[1].Name != "a.go" || entries[2].Name != "b.txt" {
+		t.Fatalf("kind asc sort failed: %+v", entries)
+	}
+
+	// Icons
+	if got := entries[0].Icon(iconsASCII); got != "▪" {
+		t.Errorf("ASCII dir icon: want '▪', got %q", got)
+	}
+	if got := entries[1].Icon(iconsNerd); got == "" {
+		t.Errorf("Nerd Go icon should be non-empty")
+	}
+}
+
+func TestModel_SortCycleIconsAndNavigationHistory(t *testing.T) {
+	root := t.TempDir()
+	dirA := filepath.Join(root, "dirA")
+	dirB := filepath.Join(root, "dirB")
+	if err := os.Mkdir(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "small.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := NewModel(root, NewStyles(nil))
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = next.(Model)
+
+	// Header shows sort pill and metadata column renders file size
+	view := m.View()
+	if !strings.Contains(view, "Name ↑") || !strings.Contains(view, "2 B") {
+		t.Errorf("expected 'Name ↑' sort pill and '2 B' size metadata in view")
+	}
+
+	// 'o' cycles to Modified (default desc)
+	next, _ = m.Update(keyMsg('o'))
+	m = next.(Model)
+	if m.sortField != sortModified || !m.sortDesc {
+		t.Fatalf("expected sortModified desc after 'o', got field=%v desc=%v", m.sortField, m.sortDesc)
+	}
+
+	// 'r' flips direction to asc
+	next, _ = m.Update(keyMsg('r'))
+	m = next.(Model)
+	if m.sortDesc {
+		t.Fatalf("expected sortDesc=false after 'r'")
+	}
+
+	// 't' toggles foldersFirst off
+	next, _ = m.Update(keyMsg('t'))
+	m = next.(Model)
+	if m.foldersFirst {
+		t.Fatalf("expected foldersFirst=false after 't'")
+	}
+
+	// 'i' cycles icons OFF -> ASCII -> NERD
+	next, _ = m.Update(keyMsg('i'))
+	m = next.(Model)
+	if m.iconMode != iconsASCII {
+		t.Fatalf("expected iconsASCII after 'i', got %v", m.iconMode)
+	}
+	if !strings.Contains(m.View(), "▪") {
+		t.Errorf("expected ASCII dir icon '▪' in view")
+	}
+
+	// Navigate: root -> dirA -> back (<) -> forward (>) -> prev (-)
+	m.navigateTo(dirA)
+	if m.currentDir != dirA {
+		t.Fatalf("expected dirA, got %s", m.currentDir)
+	}
+	m.navigateTo(dirB)
+	if m.currentDir != dirB {
+		t.Fatalf("expected dirB, got %s", m.currentDir)
+	}
+
+	// '<' goes back to dirA
+	next, _ = m.Update(keyMsg('<'))
+	m = next.(Model)
+	if m.currentDir != dirA {
+		t.Fatalf("expected '<' to go back to dirA, got %s", m.currentDir)
+	}
+
+	// '>' goes forward to dirB
+	next, _ = m.Update(keyMsg('>'))
+	m = next.(Model)
+	if m.currentDir != dirB {
+		t.Fatalf("expected '>' to go forward to dirB, got %s", m.currentDir)
+	}
+
+	// '-' jumps to previous directory (dirA)
+	next, _ = m.Update(keyMsg('-'))
+	m = next.(Model)
+	if m.currentDir != dirA {
+		t.Fatalf("expected '-' to jump to prevDir dirA, got %s", m.currentDir)
+	}
+
+	// '~' jumps to Home directory
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" {
+		next, _ = m.Update(keyMsg('~'))
+		m = next.(Model)
+		if m.currentDir != home {
+			t.Fatalf("expected '~' to jump to home %s, got %s", home, m.currentDir)
+		}
 	}
 }

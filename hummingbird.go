@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -31,6 +32,13 @@ type Model struct {
 	entries      []Entry
 	showHidden   bool
 	showHints    bool
+	sortField    SortField
+	sortDesc     bool
+	foldersFirst bool
+	iconMode     IconMode
+	history      []string
+	historyIdx   int
+	prevDir      string
 	selectedFile string
 	errMsg       string
 	view         viewMode
@@ -45,12 +53,18 @@ type Model struct {
 // NewModel initializes a Model starting in startDir.
 func NewModel(startDir string, styles Styles) Model {
 	m := Model{
-		currentDir: startDir,
-		showHidden: false,
-		showHints:  true,
-		view:       viewBrowse,
-		mode:       modeHint,
-		styles:     styles,
+		currentDir:   startDir,
+		showHidden:   false,
+		showHints:    true,
+		sortField:    sortName,
+		sortDesc:     false,
+		foldersFirst: true,
+		iconMode:     iconsNone,
+		history:      []string{startDir},
+		historyIdx:   0,
+		view:         viewBrowse,
+		mode:         modeHint,
+		styles:       styles,
 	}
 	m.reloadDir()
 	return m
@@ -147,6 +161,18 @@ func (m *Model) clampPagination() {
 	}
 }
 
+func (m *Model) applySort() {
+	SortEntries(m.entries, m.sortField, m.sortDesc, m.foldersFirst)
+	m.clampPagination()
+}
+
+func (m *Model) cycleSortField() {
+	m.sortField = m.sortField.Next()
+	// Default to newest-first for Modified and largest-first for Size.
+	m.sortDesc = m.sortField == sortModified || m.sortField == sortSize
+	m.applySort()
+}
+
 func (m *Model) reloadDir() {
 	entries, err := ReadDirEntries(m.currentDir, m.showHidden)
 	if err != nil {
@@ -158,20 +184,78 @@ func (m *Model) reloadDir() {
 	}
 	m.entries = entries
 	m.errMsg = ""
-	m.clampPagination()
+	m.applySort()
 }
 
-func (m *Model) navigateTo(dir string) {
+func (m *Model) loadDir(dir string) bool {
 	entries, err := ReadDirEntries(dir, m.showHidden)
 	if err != nil {
 		m.errMsg = fmt.Sprintf("Cannot open %s: %v", dir, err)
-		return
+		return false
 	}
 	m.currentDir = dir
 	m.entries = entries
 	m.page = 0
 	m.cursor = 0
 	m.errMsg = ""
+	m.applySort()
+	return true
+}
+
+func (m *Model) navigateTo(dir string) {
+	if dir == m.currentDir {
+		return
+	}
+	prev := m.currentDir
+	if !m.loadDir(dir) {
+		return
+	}
+	m.prevDir = prev
+	if m.historyIdx < len(m.history)-1 {
+		m.history = m.history[:m.historyIdx+1]
+	}
+	m.history = append(m.history, dir)
+	m.historyIdx = len(m.history) - 1
+}
+
+func (m *Model) goBack() {
+	if m.historyIdx <= 0 {
+		return
+	}
+	target := m.history[m.historyIdx-1]
+	prev := m.currentDir
+	if m.loadDir(target) {
+		m.prevDir = prev
+		m.historyIdx--
+	}
+}
+
+func (m *Model) goForward() {
+	if m.historyIdx >= len(m.history)-1 {
+		return
+	}
+	target := m.history[m.historyIdx+1]
+	prev := m.currentDir
+	if m.loadDir(target) {
+		m.prevDir = prev
+		m.historyIdx++
+	}
+}
+
+func (m *Model) goHome() {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		m.errMsg = "Cannot determine home directory"
+		return
+	}
+	m.navigateTo(home)
+}
+
+func (m *Model) goPrevDir() {
+	if m.prevDir == "" {
+		return
+	}
+	m.navigateTo(m.prevDir)
 }
 
 func (m *Model) openEntry(idx int) (quit bool) {
@@ -261,6 +345,32 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "]", "pgdown":
 		m.nextPage()
+		return m, nil
+	case "o":
+		m.cycleSortField()
+		return m, nil
+	case "r":
+		m.sortDesc = !m.sortDesc
+		m.applySort()
+		return m, nil
+	case "t":
+		m.foldersFirst = !m.foldersFirst
+		m.applySort()
+		return m, nil
+	case "i":
+		m.iconMode = m.iconMode.Next()
+		return m, nil
+	case "~":
+		m.goHome()
+		return m, nil
+	case "-":
+		m.goPrevDir()
+		return m, nil
+	case "<", "alt+left":
+		m.goBack()
+		return m, nil
+	case ">", "alt+right":
+		m.goForward()
 		return m, nil
 	case "?":
 		m.view = viewSettings
@@ -387,6 +497,14 @@ func (m Model) renderBrowseView() string {
 	return renderFrame(m.styles.Renderer, fw, assembled)
 }
 
+func (m Model) sortLabel() string {
+	arrow := "↑"
+	if m.sortDesc {
+		arrow = "↓"
+	}
+	return fmt.Sprintf("%s %s", m.sortField.Label(), arrow)
+}
+
 func (m Model) renderHeader(frameWidth int) string {
 	dirCount, fileCount := 0, 0
 	for _, e := range m.entries {
@@ -401,6 +519,7 @@ func (m Model) renderHeader(frameWidth int) string {
 	left := m.styles.AppTitle.Render("hummingbird") + m.styles.Muted.Render(summary)
 
 	var pills []string
+	pills = append(pills, m.styles.SortPill.Render(m.sortLabel()))
 	if m.totalPages() > 1 {
 		pills = append(pills, m.styles.PagePill.Render(fmt.Sprintf("Page %d/%d", m.page+1, m.totalPages())))
 	}
@@ -453,15 +572,25 @@ func (m Model) renderEntries(frameWidth int) string {
 
 	start, end := m.pageBounds()
 	pageEntries := m.entries[start:end]
+	now := time.Now()
 
-	// Prefix layout:
-	// - Cursor mode: "▸ " (2 cols) + optional "a)  " (4 cols when hints shown)
-	// - Hint mode:   "  " (2 cols) + optional "a)  " (4 cols when hints shown)
+	// Show right-aligned size (7 cols) + modified time (6 cols) when frame is wide enough.
+	showMeta := frameWidth >= 52
+	metaReserve := 0
+	if showMeta {
+		metaReserve = 17 // 2 gap + 7 size + 2 gap + 6 time
+	}
+
 	prefixWidth := 2
 	if m.showHints {
 		prefixWidth = 6
 	}
-	maxNameWidth := frameWidth - prefixWidth
+	iconReserve := 0
+	if m.iconMode != iconsNone {
+		iconReserve = 2
+	}
+
+	maxNameWidth := frameWidth - prefixWidth - iconReserve - metaReserve
 	if maxNameWidth < 10 {
 		maxNameWidth = 10
 	}
@@ -480,10 +609,15 @@ func (m Model) renderEntries(frameWidth int) string {
 			lead = m.styles.CursorMarker.Render("▸") + " "
 		}
 
+		iconPrefix := ""
+		if icon := entry.Icon(m.iconMode); icon != "" {
+			iconPrefix = m.styleEntry(entry, icon) + " "
+		}
+
 		name := truncateToWidth(entry.DisplayName(), maxNameWidth)
 		styledName := m.styleEntry(entry, name)
 
-		var row string
+		var left string
 		if m.showHints {
 			badge := "    "
 			if i < len(hintKeys) {
@@ -494,9 +628,17 @@ func (m Model) renderEntries(frameWidth int) string {
 					badge = m.styles.KeyBadge.Render(badgeStr) + "  "
 				}
 			}
-			row = lead + badge + styledName
+			left = lead + badge + iconPrefix + styledName
 		} else {
-			row = lead + styledName
+			left = lead + iconPrefix + styledName
+		}
+
+		row := left
+		if showMeta {
+			sizeStr := fmt.Sprintf("%7s", FormatSize(entry.Size, entry.IsDir))
+			timeStr := fmt.Sprintf("%6s", FormatRelativeTime(entry.ModTime, now))
+			meta := m.styles.Meta.Render(sizeStr + "  " + timeStr)
+			row = renderSplitLine(left, meta, frameWidth)
 		}
 
 		if isSelected {
@@ -544,6 +686,7 @@ func (m Model) renderFooter(frameWidth int) string {
 			m.styles.FooterKey.Render("↑/↓/j/k)") + " Move",
 			m.styles.FooterKey.Render("Enter/l)") + " Open",
 			m.styles.FooterKey.Render("h/e)") + " Parent",
+			m.styles.FooterKey.Render("o/r)") + " Sort",
 		}
 		if m.totalPages() > 1 {
 			parts = append(parts, m.styles.FooterKey.Render("[/])")+" Page")
@@ -558,8 +701,9 @@ func (m Model) renderFooter(frameWidth int) string {
 		}
 		parts = append(parts,
 			m.styles.FooterKey.Render("e)")+" Parent",
-			m.styles.FooterKey.Render("y)")+" Hidden",
-			m.styles.FooterKey.Render("u)")+" Hints",
+			m.styles.FooterKey.Render("o/r)")+" Sort",
+			m.styles.FooterKey.Render("</>)")+" Hist",
+			m.styles.FooterKey.Render("~/-)")+" Home/Prev",
 			m.styles.FooterKey.Render("?)")+" Settings",
 			m.styles.FooterKey.Render("q)")+" Quit",
 		)

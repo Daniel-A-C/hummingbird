@@ -21,6 +21,20 @@ func (m Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "u":
 		m.showHints = !m.showHints
 		return m, nil
+	case "o":
+		m.cycleSortField()
+		return m, nil
+	case "r":
+		m.sortDesc = !m.sortDesc
+		m.applySort()
+		return m, nil
+	case "t":
+		m.foldersFirst = !m.foldersFirst
+		m.applySort()
+		return m, nil
+	case "i":
+		m.iconMode = m.iconMode.Next()
+		return m, nil
 	}
 	return m, nil
 }
@@ -50,25 +64,33 @@ func (m Model) renderSettingsView() string {
 		return m.styles.OffPill.Render("OFF")
 	}
 
-	rowHidden := renderSplitLine(
-		m.styles.KeyBadge.Render("y)")+"  "+m.styles.File.Render("Show hidden files"),
-		togglePill(m.showHidden),
-		contentWidth,
-	)
-	rowHints := renderSplitLine(
-		m.styles.KeyBadge.Render("u)")+"  "+m.styles.File.Render("Show key hints"),
-		togglePill(m.showHints),
-		contentWidth,
-	)
+	row := func(key, label, pill string) string {
+		return renderSplitLine(
+			m.styles.KeyBadge.Render(key)+"  "+m.styles.File.Render(label),
+			pill,
+			contentWidth,
+		)
+	}
 
-	card := m.styles.CardBox.Width(boxInnerWidth).Render(
-		strings.Join([]string{rowHidden, "", rowHints}, "\n"),
-	)
+	iconPill := m.styles.OffPill.Render(m.iconMode.Label())
+	if m.iconMode != iconsNone {
+		iconPill = m.styles.ActivePill.Render(m.iconMode.Label())
+	}
+
+	rows := []string{
+		row("y)", "Show hidden files", togglePill(m.showHidden)),
+		row("u)", "Show key hints", togglePill(m.showHints)),
+		row("t)", "Folders first", togglePill(m.foldersFirst)),
+		row("o)", "Sort by", m.styles.SortPill.Render(m.sortLabel())),
+		row("r)", "Reverse sort order", togglePill(m.sortDesc)),
+		row("i)", "File icons", iconPill),
+	}
+
+	card := m.styles.CardBox.Width(boxInnerWidth).Render(strings.Join(rows, "\n"))
 
 	divider := renderDivider(m.styles.Divider, fw)
 	footer := m.styles.Footer.Render(
-		m.styles.FooterKey.Render("y)") + " Toggle hidden  •  " +
-			m.styles.FooterKey.Render("u)") + " Toggle hints  •  " +
+		m.styles.FooterKey.Render("y/u/t/o/r/i)") + " Toggle  •  " +
 			m.styles.FooterKey.Render("Esc / q / ?)") + " Back",
 	)
 
