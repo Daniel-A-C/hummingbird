@@ -42,9 +42,22 @@ type Model struct {
 	foldersFirst        bool
 	iconMode            IconMode
 	previewPane         bool
+	showSidebar         bool
+	sidebarFocused      bool
+	sidebarCursor       int
+	sidebarPlaces       []Place
+	frecency            *FrecencyStore
+	frecencyPath        string
+	tabs                []TabState
+	activeTab           int
+	dualPane            bool
 	gitStatus           map[string]string
 	inspector           inspectorState
 	quickLookFn         func(path string) error
+	openFn              func(path string) error
+	revealFn            func(path string) error
+	copyPathFn          func(text string) error
+	copyFileFn          func(path string) error
 	config              Config
 	configPath          string
 	settingsCursor      int
@@ -96,6 +109,12 @@ func NewModel(startDir string, styles Styles) Model {
 
 // NewModelWithConfig initializes a Model hydrated from cfg and wired to persist to configPath.
 func NewModelWithConfig(startDir string, cfg Config, configPath string, styles Styles) Model {
+	frecPath := ""
+	if configPath != "" {
+		frecPath = filepath.Join(filepath.Dir(configPath), "frecency.json")
+	}
+	frec := LoadFrecency(frecPath)
+
 	m := Model{
 		currentDir:   startDir,
 		showHidden:   cfg.ShowHidden,
@@ -105,6 +124,8 @@ func NewModelWithConfig(startDir string, cfg Config, configPath string, styles S
 		foldersFirst: cfg.FoldersFirst,
 		iconMode:     ParseIconMode(cfg.Icons),
 		previewPane:  cfg.PreviewPane,
+		frecency:     frec,
+		frecencyPath: frecPath,
 		config:       cfg,
 		configPath:   configPath,
 		history:      []string{startDir},
@@ -114,6 +135,8 @@ func NewModelWithConfig(startDir string, cfg Config, configPath string, styles S
 		styles:       styles,
 	}
 	m.reloadDir()
+	m.syncActiveTab()
+	m.refreshSidebarPlaces()
 	return m
 }
 
@@ -171,7 +194,7 @@ func (m Model) ResultPath() string {
 }
 
 func (m Model) frameWidth() int {
-	if m.previewPane && m.view == viewBrowse {
+	if (m.previewPane || m.showSidebar || m.dualPane) && m.view == viewBrowse {
 		return responsiveFrameWidth(m.width, 128, minFrameWidth)
 	}
 	return responsiveFrameWidth(m.width, defaultFrameWidth, minFrameWidth)
@@ -319,6 +342,14 @@ func (m *Model) navigateTo(dir string) {
 	}
 	m.history = append(m.history, dir)
 	m.historyIdx = len(m.history) - 1
+	if m.frecency != nil {
+		m.frecency.Record(dir, time.Now())
+		if m.frecencyPath != "" {
+			_ = SaveFrecency(m.frecencyPath, m.frecency)
+		}
+		m.refreshSidebarPlaces()
+	}
+	m.syncActiveTab()
 }
 
 func (m *Model) goBack() {
@@ -438,6 +469,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.promptKind != promptNone {
 			return m.updatePrompt(msg)
 		}
+		if m.sidebarFocused {
+			return m.updateSidebar(msg)
+		}
 		m.statusMsg = ""
 		return m.updateBrowse(msg)
 	}
@@ -509,6 +543,94 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "w":
 		if entry, ok := m.activePreviewEntry(); ok {
 			m.triggerQuickLook(entry.Path)
+		}
+		return m, nil
+	case "F":
+		m.showSidebar = !m.showSidebar
+		if !m.showSidebar {
+			m.sidebarFocused = false
+		} else {
+			m.refreshSidebarPlaces()
+		}
+		return m, nil
+	case "ctrl+b":
+		if !m.showSidebar {
+			m.showSidebar = true
+			m.refreshSidebarPlaces()
+			m.sidebarFocused = true
+		} else {
+			m.sidebarFocused = !m.sidebarFocused
+		}
+		return m, nil
+	case "ctrl+t":
+		m.newTab()
+		return m, nil
+	case "ctrl+w":
+		m.closeActiveTab()
+		return m, nil
+	case "{":
+		m.switchTab(-1)
+		return m, nil
+	case "}":
+		m.switchTab(1)
+		return m, nil
+	case "|":
+		m.toggleDualPane()
+		return m, nil
+	case "O":
+		if entry, ok := m.activePreviewEntry(); ok {
+			fn := m.openFn
+			if fn == nil {
+				fn = OpenWithDefaultApp
+			}
+			if err := fn(entry.Path); err != nil {
+				m.errMsg = fmt.Sprintf("Open failed: %v", err)
+			} else {
+				m.statusMsg = fmt.Sprintf("Opened %q", entry.Name)
+			}
+		}
+		return m, nil
+	case "E":
+		target := m.currentDir
+		if entry, ok := m.activePreviewEntry(); ok {
+			target = entry.Path
+		}
+		fn := m.revealFn
+		if fn == nil {
+			fn = RevealInFinder
+		}
+		if err := fn(target); err != nil {
+			m.errMsg = fmt.Sprintf("Reveal failed: %v", err)
+		} else {
+			m.statusMsg = fmt.Sprintf("Revealed %q in Finder", filepath.Base(target))
+		}
+		return m, nil
+	case "C":
+		target := m.currentDir
+		if entry, ok := m.activePreviewEntry(); ok {
+			target = entry.Path
+		}
+		fn := m.copyPathFn
+		if fn == nil {
+			fn = CopyPathToClipboard
+		}
+		if err := fn(target); err != nil {
+			m.errMsg = fmt.Sprintf("Copy path failed: %v", err)
+		} else {
+			m.statusMsg = fmt.Sprintf("Copied path: %s", shortenHomePath(target))
+		}
+		return m, nil
+	case "W":
+		if entry, ok := m.activePreviewEntry(); ok {
+			fn := m.copyFileFn
+			if fn == nil {
+				fn = CopyFileToPasteboard
+			}
+			if err := fn(entry.Path); err != nil {
+				m.errMsg = fmt.Sprintf("Copy file failed: %v", err)
+			} else {
+				m.statusMsg = fmt.Sprintf("Copied %q to macOS pasteboard", entry.Name)
+			}
 		}
 		return m, nil
 	case "~":
@@ -674,6 +796,8 @@ func (m Model) updateCursorMode(key string) (tea.Model, tea.Cmd) {
 		m.openPrompt(promptFilter, m.filterQuery, len([]rune(m.filterQuery)), Entry{})
 	case "S":
 		m.openSearch(searchSpotlight)
+	case "m":
+		m.toggleBookmarkCurrentDir()
 	case "u":
 		m.performUndo()
 	}
@@ -703,25 +827,54 @@ func (m Model) renderBrowseView() string {
 	fw := m.frameWidth()
 
 	headerZone := m.renderHeader(fw)
+	tabBarZone := m.renderTabBar(fw)
 	locationZone := m.renderLocationCard(fw)
-	var bodyZone string
-	if m.previewPane {
-		bodyZone = m.renderMillerBody(fw)
-	} else {
-		bodyZone = m.renderEntries(fw)
+
+	contentW := fw
+	sidebarW := 0
+	if m.showSidebar && fw >= 64 {
+		sidebarW = 22
+		contentW = fw - sidebarW - 2
 	}
+
+	var mainContent string
+	switch {
+	case m.dualPane && len(m.tabs) >= 2:
+		mainContent = m.renderDualPaneBody(contentW)
+	case m.previewPane:
+		mainContent = m.renderMillerBody(contentW)
+	default:
+		mainContent = m.renderEntries(contentW)
+	}
+
+	bodyZone := mainContent
+	if sidebarW > 0 {
+		paneH := m.maxEntryLines()
+		if paneH > 23 {
+			paneH = 23
+		}
+		if paneH < 10 {
+			paneH = 10
+		}
+		sidebar := m.renderSidebarPane(sidebarW, paneH)
+		bodyZone = lipgloss.JoinHorizontal(lipgloss.Top, sidebar, "  ", mainContent)
+	}
+
 	dividerZone := renderDivider(m.styles.Divider, fw)
 	statusZone := m.renderStatusLine(fw)
 	footerZone := m.renderFooter(fw)
 
-	parts := []string{
-		headerZone,
+	parts := []string{headerZone}
+	if tabBarZone != "" {
+		parts = append(parts, tabBarZone)
+	}
+	parts = append(parts,
 		locationZone,
 		"",
 		bodyZone,
 		"",
 		dividerZone,
-	}
+	)
 	if statusZone != "" {
 		parts = append(parts, statusZone)
 	}
@@ -761,6 +914,12 @@ func (m Model) renderHeader(frameWidth int) string {
 		pills = append(pills, m.styles.CursorPill.Render("CURSOR"))
 	} else {
 		pills = append(pills, m.styles.ModePill.Render("HINT"))
+	}
+	if m.dualPane {
+		pills = append(pills, m.styles.PagePill.Render("DUAL"))
+	}
+	if m.showSidebar {
+		pills = append(pills, m.styles.PagePill.Render("PLACES"))
 	}
 	if m.previewPane {
 		pills = append(pills, m.styles.PagePill.Render("PREVIEW"))

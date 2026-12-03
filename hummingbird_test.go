@@ -1254,3 +1254,96 @@ func TestPreview_DirCodeArchiveAndInspector(t *testing.T) {
 		t.Fatalf("expected viewBrowse after Esc from Inspector")
 	}
 }
+
+func TestSidebar_FrecencyBookmarksMacOSAndTabs(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	fileA := filepath.Join(dirA, "readme.txt")
+	if err := os.WriteFile(fileA, []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Frecency ranking & persistence
+	frecPath := filepath.Join(t.TempDir(), "frecency.json")
+	frec := NewFrecencyStore()
+	now := time.Now()
+	frec.Record(dirA, now.Add(-48*time.Hour))
+	frec.Record(dirB, now.Add(-5*time.Minute))
+	frec.Record(dirB, now.Add(-2*time.Minute))
+	if err := SaveFrecency(frecPath, frec); err != nil {
+		t.Fatalf("SaveFrecency failed: %v", err)
+	}
+	loadedFrec := LoadFrecency(frecPath)
+	top := loadedFrec.TopDirs(5, now, map[string]bool{})
+	if len(top) < 2 || top[0].Path != dirB {
+		t.Fatalf("expected dirB to rank first by frecency, got %+v", top)
+	}
+
+	// Model with injectable macOS hooks + config path
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	m := NewModelWithConfig(dirA, DefaultConfig(), cfgPath, NewStyles(nil))
+	var opened, revealed, copiedPath, copiedFile string
+	m.openFn = func(p string) error { opened = p; return nil }
+	m.revealFn = func(p string) error { revealed = p; return nil }
+	m.copyPathFn = func(s string) error { copiedPath = s; return nil }
+	m.copyFileFn = func(p string) error { copiedFile = p; return nil }
+
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+	m = next.(Model)
+
+	// macOS bridge actions: O, E, C, W
+	next, _ = m.Update(keyMsg('O'))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg('E'))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg('C'))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg('W'))
+	m = next.(Model)
+	if opened != fileA || revealed != fileA || copiedPath != fileA || copiedFile != fileA {
+		t.Fatalf("macOS hooks mismatch: open=%q reveal=%q copyPath=%q copyFile=%q", opened, revealed, copiedPath, copiedFile)
+	}
+
+	// Switch to Cursor Mode and bookmark dirA with 'm'
+	next, _ = m.Update(specialKey(tea.KeyTab))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg('m'))
+	m = next.(Model)
+	savedCfg, err := LoadConfig(cfgPath)
+	if err != nil || len(savedCfg.Bookmarks) != 1 {
+		t.Fatalf("expected 1 persisted bookmark after 'm', got err=%v bookmarks=%v", err, savedCfg.Bookmarks)
+	}
+
+	// Toggle Favorites sidebar with 'F'
+	next, _ = m.Update(keyMsg('F'))
+	m = next.(Model)
+	if !m.showSidebar || !strings.Contains(m.View(), "PLACES") {
+		t.Errorf("expected showSidebar=true and PLACES pill after 'F'")
+	}
+
+	// Multi-tab: Ctrl+T opens tab 2, navigate to dirB, '|' enables dual-pane, '{' switches back to tab 1, Ctrl+W closes tab
+	next, _ = m.Update(specialKey(tea.KeyCtrlT))
+	m = next.(Model)
+	if len(m.tabs) != 2 || m.activeTab != 1 {
+		t.Fatalf("expected 2 tabs with activeTab=1, got len=%d active=%d", len(m.tabs), m.activeTab)
+	}
+	m.navigateTo(dirB)
+
+	next, _ = m.Update(keyMsg('|'))
+	m = next.(Model)
+	if !m.dualPane || !strings.Contains(m.View(), "DUAL") {
+		t.Errorf("expected dualPane=true and DUAL pill after '|'")
+	}
+
+	next, _ = m.Update(keyMsg('{'))
+	m = next.(Model)
+	if m.activeTab != 0 || m.currentDir != dirA {
+		t.Fatalf("expected '{' to switch back to tab 0 (dirA), got tab=%d dir=%q", m.activeTab, m.currentDir)
+	}
+
+	next, _ = m.Update(specialKey(tea.KeyCtrlW))
+	m = next.(Model)
+	if len(m.tabs) != 1 || m.dualPane {
+		t.Fatalf("expected Ctrl+W to close tab and disable dualPane, got tabs=%d dual=%v", len(m.tabs), m.dualPane)
+	}
+}
