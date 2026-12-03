@@ -28,38 +28,50 @@ const (
 
 // Model holds all application state for the Bubble Tea TUI.
 type Model struct {
-	currentDir   string
-	entries      []Entry
-	showHidden   bool
-	showHints    bool
-	sortField    SortField
-	sortDesc     bool
-	foldersFirst bool
-	iconMode     IconMode
-	history      []string
-	historyIdx   int
-	prevDir      string
-	selectedFile string
-	errMsg       string
-	view         viewMode
-	mode         inputMode
-	page         int
-	cursor       int
-	width        int
-	height       int
-	styles       Styles
+	currentDir     string
+	entries        []Entry
+	showHidden     bool
+	showHints      bool
+	sortField      SortField
+	sortDesc       bool
+	foldersFirst   bool
+	iconMode       IconMode
+	config         Config
+	configPath     string
+	settingsCursor int
+	settingsStatus string
+	settingsErr    string
+	history        []string
+	historyIdx     int
+	prevDir        string
+	selectedFile   string
+	errMsg         string
+	view           viewMode
+	mode           inputMode
+	page           int
+	cursor         int
+	width          int
+	height         int
+	styles         Styles
 }
 
-// NewModel initializes a Model starting in startDir.
+// NewModel initializes a Model starting in startDir with default in-memory settings.
 func NewModel(startDir string, styles Styles) Model {
+	return NewModelWithConfig(startDir, DefaultConfig(), "", styles)
+}
+
+// NewModelWithConfig initializes a Model hydrated from cfg and wired to persist to configPath.
+func NewModelWithConfig(startDir string, cfg Config, configPath string, styles Styles) Model {
 	m := Model{
 		currentDir:   startDir,
-		showHidden:   false,
-		showHints:    true,
-		sortField:    sortName,
-		sortDesc:     false,
-		foldersFirst: true,
-		iconMode:     iconsNone,
+		showHidden:   cfg.ShowHidden,
+		showHints:    cfg.ShowHints,
+		sortField:    ParseSortField(cfg.SortBy),
+		sortDesc:     cfg.SortDesc,
+		foldersFirst: cfg.FoldersFirst,
+		iconMode:     ParseIconMode(cfg.Icons),
+		config:       cfg,
+		configPath:   configPath,
 		history:      []string{startDir},
 		historyIdx:   0,
 		view:         viewBrowse,
@@ -68,6 +80,44 @@ func NewModel(startDir string, styles Styles) Model {
 	}
 	m.reloadDir()
 	return m
+}
+
+func (m Model) toConfig() Config {
+	cfg := m.config
+	cfg.ShowHidden = m.showHidden
+	cfg.ShowHints = m.showHints
+	cfg.FoldersFirst = m.foldersFirst
+	cfg.SortBy = m.sortField.ConfigValue()
+	cfg.SortDesc = m.sortDesc
+	cfg.Icons = m.iconMode.ConfigValue()
+	return cfg
+}
+
+func (m *Model) saveConfig() {
+	m.config = m.toConfig()
+	if m.configPath == "" {
+		m.settingsStatus = "Updated (in-memory)"
+		m.settingsErr = ""
+		return
+	}
+	if err := SaveConfig(m.configPath, m.config); err != nil {
+		m.settingsErr = fmt.Sprintf("Save failed: %v", err)
+		m.settingsStatus = ""
+		return
+	}
+	m.settingsErr = ""
+	m.settingsStatus = "Saved to " + shortenHomePath(m.configPath)
+}
+
+func (m *Model) applyConfig(cfg Config) {
+	m.config = cfg
+	m.showHidden = cfg.ShowHidden
+	m.showHints = cfg.ShowHints
+	m.sortField = ParseSortField(cfg.SortBy)
+	m.sortDesc = cfg.SortDesc
+	m.foldersFirst = cfg.FoldersFirst
+	m.iconMode = ParseIconMode(cfg.Icons)
+	m.reloadDir()
 }
 
 // ResultPath returns the path to emit on stdout when Hummingbird exits:
@@ -374,6 +424,9 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "?":
 		m.view = viewSettings
+		m.settingsCursor = 0
+		m.settingsStatus = ""
+		m.settingsErr = ""
 		return m, nil
 	}
 
@@ -393,9 +446,6 @@ func (m Model) updateHintMode(key string) (tea.Model, tea.Cmd) {
 	case "y":
 		m.showHidden = !m.showHidden
 		m.reloadDir()
-		return m, nil
-	case "u":
-		m.showHints = !m.showHints
 		return m, nil
 	case "up":
 		m.mode = modeCursor
@@ -450,8 +500,6 @@ func (m Model) updateCursorMode(key string) (tea.Model, tea.Cmd) {
 	case "y", ".":
 		m.showHidden = !m.showHidden
 		m.reloadDir()
-	case "u":
-		m.showHints = !m.showHints
 	}
 	return m, nil
 }
@@ -747,7 +795,13 @@ func main() {
 		renderer = lipgloss.NewRenderer(os.Stderr)
 	}
 
-	m := NewModel(startDir, NewStyles(renderer))
+	cfgPath := DefaultConfigPath()
+	cfg, cfgErr := LoadConfig(cfgPath)
+
+	m := NewModelWithConfig(startDir, cfg, cfgPath, NewStyles(renderer))
+	if cfgErr != nil {
+		m.errMsg = fmt.Sprintf("Config warning: %v", cfgErr)
+	}
 	p := tea.NewProgram(m, opts...)
 	finalModel, err := p.Run()
 	if err != nil {

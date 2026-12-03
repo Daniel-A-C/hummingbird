@@ -189,12 +189,11 @@ func TestModel_TogglesBrowseAndSettingsViews(t *testing.T) {
 		t.Errorf("expected HIDDEN pill in header when showHidden=true")
 	}
 
-	// Toggle hints with 'u'
+	// 'u' in browse mode should no longer toggle hints on the fly
 	next, _ = m.Update(keyMsg('u'))
 	m = next.(Model)
-	viewNoHints := m.View()
-	if strings.Contains(viewNoHints, "a)") {
-		t.Errorf("expected no a) hint in View() when showHints=false")
+	if !m.showHints {
+		t.Errorf("expected 'u' in browse mode to leave showHints unchanged")
 	}
 
 	// Open settings with '?'
@@ -203,6 +202,14 @@ func TestModel_TogglesBrowseAndSettingsViews(t *testing.T) {
 	if m.view != viewSettings {
 		t.Fatalf("expected viewSettings after '?'")
 	}
+
+	// Toggle hints with 'u' inside Settings
+	next, _ = m.Update(keyMsg('u'))
+	m = next.(Model)
+	if m.showHints {
+		t.Errorf("expected 'u' inside Settings to toggle showHints=false")
+	}
+
 	settingsView := m.View()
 	for _, want := range []string{"Settings", "SETTINGS", "Show hidden files", "ON", "OFF"} {
 		if !strings.Contains(settingsView, want) {
@@ -210,7 +217,7 @@ func TestModel_TogglesBrowseAndSettingsViews(t *testing.T) {
 		}
 	}
 
-	// Close settings with Esc
+	// Close settings with Esc and confirm hints are hidden in browse view
 	next, cmd := m.Update(specialKey(tea.KeyEsc))
 	if cmd != nil {
 		t.Fatalf("expected Esc in settings to return to browse, not quit")
@@ -218,6 +225,9 @@ func TestModel_TogglesBrowseAndSettingsViews(t *testing.T) {
 	m = next.(Model)
 	if m.view != viewBrowse {
 		t.Fatalf("expected viewBrowse after Esc from settings")
+	}
+	if strings.Contains(m.View(), "a)") {
+		t.Errorf("expected no a) hint in View() when showHints=false")
 	}
 
 	// Quit from browse with 'q'
@@ -566,5 +576,102 @@ func TestModel_SortCycleIconsAndNavigationHistory(t *testing.T) {
 		if m.currentDir != home {
 			t.Fatalf("expected '~' to jump to home %s, got %s", home, m.currentDir)
 		}
+	}
+}
+
+func TestConfig_LoadSaveRoundTrip(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "hummingbird", "config.toml")
+
+	// Missing file returns defaults without error
+	def, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig on missing file returned error: %v", err)
+	}
+	if !def.ShowHints || !def.FoldersFirst || def.SortBy != "name" || def.Icons != "off" {
+		t.Fatalf("unexpected default config: %+v", def)
+	}
+
+	want := Config{
+		ShowHidden:   true,
+		ShowHints:    false,
+		FoldersFirst: false,
+		SortBy:       "modified",
+		SortDesc:     true,
+		Icons:        "nerd",
+		Editor:       "nvim",
+		PreviewPane:  true,
+		Bookmarks:    []string{"~/code", "~/Downloads"},
+	}
+	if err := SaveConfig(cfgPath, want); err != nil {
+		t.Fatalf("SaveConfig failed: %v", err)
+	}
+
+	got, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if got.ShowHidden != want.ShowHidden ||
+		got.ShowHints != want.ShowHints ||
+		got.FoldersFirst != want.FoldersFirst ||
+		got.SortBy != want.SortBy ||
+		got.SortDesc != want.SortDesc ||
+		got.Icons != want.Icons ||
+		got.Editor != want.Editor ||
+		got.PreviewPane != want.PreviewPane ||
+		len(got.Bookmarks) != len(want.Bookmarks) {
+		t.Fatalf("config round-trip mismatch:\nwant: %+v\ngot:  %+v", want, got)
+	}
+}
+
+func TestModel_InteractiveSettingsPersistsAndResets(t *testing.T) {
+	root := setupTestDir(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+
+	cfg := DefaultConfig()
+	cfg.Editor = "hx"
+	m := NewModelWithConfig(root, cfg, cfgPath, NewStyles(nil))
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = next.(Model)
+
+	// Open settings
+	next, _ = m.Update(keyMsg('?'))
+	m = next.(Model)
+
+	// Move cursor down once (row 1: Show key hints) and press Enter to toggle off
+	next, _ = m.Update(keyMsg('j'))
+	m = next.(Model)
+	if m.settingsCursor != 1 {
+		t.Fatalf("expected settingsCursor=1, got %d", m.settingsCursor)
+	}
+	next, _ = m.Update(specialKey(tea.KeyEnter))
+	m = next.(Model)
+	if m.showHints {
+		t.Fatalf("expected showHints=false after Enter on row 1")
+	}
+
+	// Verify live persistence to disk AND preservation of Editor field
+	saved, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig after settings change failed: %v", err)
+	}
+	if saved.ShowHints {
+		t.Errorf("expected persisted show_hints=false")
+	}
+	if saved.Editor != "hx" {
+		t.Errorf("expected persisted editor to remain 'hx', got %q", saved.Editor)
+	}
+
+	// 'R' resets settings to defaults and persists
+	next, _ = m.Update(keyMsg('R'))
+	m = next.(Model)
+	if !m.showHints {
+		t.Fatalf("expected showHints=true after 'R' reset")
+	}
+	saved, err = LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig after reset failed: %v", err)
+	}
+	if !saved.ShowHints {
+		t.Errorf("expected persisted show_hints=true after reset")
 	}
 }

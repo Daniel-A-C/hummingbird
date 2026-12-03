@@ -7,6 +7,31 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
+const settingsItemCount = 6
+
+func (m *Model) toggleSettingAt(idx int) {
+	switch idx {
+	case 0:
+		m.showHidden = !m.showHidden
+		m.reloadDir()
+	case 1:
+		m.showHints = !m.showHints
+	case 2:
+		m.foldersFirst = !m.foldersFirst
+		m.applySort()
+	case 3:
+		m.cycleSortField()
+	case 4:
+		m.sortDesc = !m.sortDesc
+		m.applySort()
+	case 5:
+		m.iconMode = m.iconMode.Next()
+	default:
+		return
+	}
+	m.saveConfig()
+}
+
 func (m Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "ctrl+c":
@@ -14,26 +39,49 @@ func (m Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc", "q", "?":
 		m.view = viewBrowse
 		return m, nil
+	case "up", "k":
+		if m.settingsCursor > 0 {
+			m.settingsCursor--
+		} else {
+			m.settingsCursor = settingsItemCount - 1
+		}
+		return m, nil
+	case "down", "j":
+		m.settingsCursor = (m.settingsCursor + 1) % settingsItemCount
+		return m, nil
+	case "enter", " ", "left", "right", "l":
+		m.toggleSettingAt(m.settingsCursor)
+		return m, nil
 	case "y":
-		m.showHidden = !m.showHidden
-		m.reloadDir()
+		m.settingsCursor = 0
+		m.toggleSettingAt(0)
 		return m, nil
 	case "u":
-		m.showHints = !m.showHints
-		return m, nil
-	case "o":
-		m.cycleSortField()
-		return m, nil
-	case "r":
-		m.sortDesc = !m.sortDesc
-		m.applySort()
+		m.settingsCursor = 1
+		m.toggleSettingAt(1)
 		return m, nil
 	case "t":
-		m.foldersFirst = !m.foldersFirst
-		m.applySort()
+		m.settingsCursor = 2
+		m.toggleSettingAt(2)
+		return m, nil
+	case "o":
+		m.settingsCursor = 3
+		m.toggleSettingAt(3)
+		return m, nil
+	case "r":
+		m.settingsCursor = 4
+		m.toggleSettingAt(4)
 		return m, nil
 	case "i":
-		m.iconMode = m.iconMode.Next()
+		m.settingsCursor = 5
+		m.toggleSettingAt(5)
+		return m, nil
+	case "R":
+		m.applyConfig(DefaultConfig())
+		m.saveConfig()
+		if m.settingsErr == "" {
+			m.settingsStatus = "Reset to defaults"
+		}
 		return m, nil
 	}
 	return m, nil
@@ -64,45 +112,73 @@ func (m Model) renderSettingsView() string {
 		return m.styles.OffPill.Render("OFF")
 	}
 
-	row := func(key, label, pill string) string {
-		return renderSplitLine(
-			m.styles.KeyBadge.Render(key)+"  "+m.styles.File.Render(label),
-			pill,
-			contentWidth,
-		)
-	}
-
 	iconPill := m.styles.OffPill.Render(m.iconMode.Label())
 	if m.iconMode != iconsNone {
 		iconPill = m.styles.ActivePill.Render(m.iconMode.Label())
 	}
 
-	rows := []string{
-		row("y)", "Show hidden files", togglePill(m.showHidden)),
-		row("u)", "Show key hints", togglePill(m.showHints)),
-		row("t)", "Folders first", togglePill(m.foldersFirst)),
-		row("o)", "Sort by", m.styles.SortPill.Render(m.sortLabel())),
-		row("r)", "Reverse sort order", togglePill(m.sortDesc)),
-		row("i)", "File icons", iconPill),
+	type settingRow struct {
+		key   string
+		label string
+		pill  string
+	}
+	items := []settingRow{
+		{"y)", "Show hidden files", togglePill(m.showHidden)},
+		{"u)", "Show key hints", togglePill(m.showHints)},
+		{"t)", "Folders first", togglePill(m.foldersFirst)},
+		{"o)", "Sort by", m.styles.SortPill.Render(m.sortLabel())},
+		{"r)", "Reverse sort order", togglePill(m.sortDesc)},
+		{"i)", "File icons", iconPill},
+	}
+
+	rows := make([]string, 0, len(items))
+	for idx, it := range items {
+		lead := "  "
+		if idx == m.settingsCursor {
+			lead = m.styles.CursorMarker.Render("▸") + " "
+		}
+		left := lead + m.styles.KeyBadge.Render(it.key) + "  " + m.styles.File.Render(it.label)
+		line := renderSplitLine(left, it.pill, contentWidth)
+		if idx == m.settingsCursor {
+			line = m.styles.CursorRow.Width(contentWidth).Render(line)
+		}
+		rows = append(rows, line)
+	}
+
+	if m.configPath != "" {
+		rows = append(rows, "", m.styles.Muted.Render("Config: "+truncatePathLeft(shortenHomePath(m.configPath), contentWidth-8)))
 	}
 
 	card := m.styles.CardBox.Width(boxInnerWidth).Render(strings.Join(rows, "\n"))
 
 	divider := renderDivider(m.styles.Divider, fw)
+
+	var statusLine string
+	if m.settingsErr != "" {
+		statusLine = m.styles.Error.Render(truncateToWidth(m.settingsErr, fw))
+	} else if m.settingsStatus != "" {
+		statusLine = m.styles.ActivePill.Render("✓") + " " + m.styles.Muted.Render(truncateToWidth(m.settingsStatus, fw-4))
+	}
+
 	footer := m.styles.Footer.Render(
-		m.styles.FooterKey.Render("y/u/t/o/r/i)") + " Toggle  •  " +
-			m.styles.FooterKey.Render("Esc / q / ?)") + " Back",
+		m.styles.FooterKey.Render("↑/↓)") + " Move  •  " +
+			m.styles.FooterKey.Render("Enter/Space)") + " Toggle  •  " +
+			m.styles.FooterKey.Render("R)") + " Reset  •  " +
+			m.styles.FooterKey.Render("Esc/q/?)") + " Back",
 	)
 
-	assembled := lipgloss.JoinVertical(
-		lipgloss.Left,
+	parts := []string{
 		header,
 		"",
 		card,
 		"",
 		divider,
-		footer,
-	)
+	}
+	if statusLine != "" {
+		parts = append(parts, statusLine)
+	}
+	parts = append(parts, footer)
 
+	assembled := lipgloss.JoinVertical(lipgloss.Left, parts...)
 	return renderFrame(m.styles.Renderer, fw, assembled)
 }
