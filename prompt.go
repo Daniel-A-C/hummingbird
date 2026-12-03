@@ -18,7 +18,27 @@ const (
 	promptNewDir
 	promptRename
 	promptConfirmTrash
+	promptCompress
+	promptConflict
 )
+
+type clipboardMode int
+
+const (
+	clipNone clipboardMode = iota
+	clipCopy
+	clipCut
+)
+
+type pasteState struct {
+	queue       []string
+	mode        clipboardMode
+	conflictSrc string
+	conflictDst string
+	doneCount   int
+	skipCount   int
+	undoPairs   []BulkRenameOp
+}
 
 type bulkRenameDoneMsg struct {
 	tmpPath string
@@ -47,6 +67,32 @@ func (m *Model) closePrompt() {
 	m.promptText = nil
 	m.promptPos = 0
 	m.promptTarget = Entry{}
+	m.promptTargets = nil
+}
+
+func (m *Model) pushUndo(action undoAction) {
+	if len(action.pairs) == 0 {
+		return
+	}
+	m.undoStack = append(m.undoStack, action)
+	if len(m.undoStack) > 50 {
+		m.undoStack = m.undoStack[len(m.undoStack)-50:]
+	}
+}
+
+func (m *Model) performUndo() {
+	if len(m.undoStack) == 0 {
+		m.statusMsg = "Nothing to undo"
+		return
+	}
+	last := m.undoStack[len(m.undoStack)-1]
+	m.undoStack = m.undoStack[:len(m.undoStack)-1]
+	if err := last.apply(); err != nil {
+		m.errMsg = fmt.Sprintf("Undo failed: %v", err)
+		return
+	}
+	m.reloadDir()
+	m.statusMsg = "Undid " + last.description
 }
 
 func (m *Model) selectEntryByPath(targetPath string) {
@@ -60,27 +106,277 @@ func (m *Model) selectEntryByPath(targetPath string) {
 	}
 }
 
+func (m Model) targetEntries() []Entry {
+	if len(m.marked) > 0 {
+		selected := make([]Entry, 0, len(m.marked))
+		for _, e := range m.entries {
+			if m.marked[e.Path] {
+				selected = append(selected, e)
+			}
+		}
+		if len(selected) > 0 {
+			return selected
+		}
+	}
+	if m.cursor >= 0 && m.cursor < len(m.entries) {
+		return []Entry{m.entries[m.cursor]}
+	}
+	return nil
+}
+
+func (m *Model) toggleMarkCurrent() {
+	if m.cursor < 0 || m.cursor >= len(m.entries) {
+		return
+	}
+	if m.marked == nil {
+		m.marked = make(map[string]bool)
+	}
+	path := m.entries[m.cursor].Path
+	if m.marked[path] {
+		delete(m.marked, path)
+	} else {
+		m.marked[path] = true
+	}
+	if m.cursor < len(m.entries)-1 {
+		m.moveCursor(1)
+	}
+}
+
+func (m *Model) toggleMarkAll() {
+	if len(m.entries) == 0 {
+		return
+	}
+	if m.marked == nil {
+		m.marked = make(map[string]bool)
+	}
+	allMarked := true
+	for _, e := range m.entries {
+		if !m.marked[e.Path] {
+			allMarked = false
+			break
+		}
+	}
+	if allMarked {
+		for _, e := range m.entries {
+			delete(m.marked, e.Path)
+		}
+		m.statusMsg = "Cleared marks"
+	} else {
+		for _, e := range m.entries {
+			m.marked[e.Path] = true
+		}
+		m.statusMsg = fmt.Sprintf("Marked %d item(s)", len(m.entries))
+	}
+}
+
+func (m *Model) yankTargets(mode clipboardMode) {
+	targets := m.targetEntries()
+	if len(targets) == 0 {
+		return
+	}
+	paths := make([]string, 0, len(targets))
+	for _, t := range targets {
+		paths = append(paths, t.Path)
+	}
+	m.clipboardMode = mode
+	m.clipboardPaths = paths
+	m.marked = make(map[string]bool)
+
+	verb := "Copied"
+	if mode == clipCut {
+		verb = "Cut"
+	}
+	m.statusMsg = fmt.Sprintf("%s %d item(s) to clipboard", verb, len(paths))
+}
+
+func (m *Model) startPaste() {
+	if m.clipboardMode == clipNone || len(m.clipboardPaths) == 0 {
+		m.statusMsg = "Clipboard is empty"
+		return
+	}
+	queue := make([]string, len(m.clipboardPaths))
+	copy(queue, m.clipboardPaths)
+	m.paste = pasteState{
+		queue: queue,
+		mode:  m.clipboardMode,
+	}
+	m.continuePaste()
+}
+
+func (m *Model) executeSinglePaste(src, dst string, overwrite bool) error {
+	if overwrite {
+		if filepath.Clean(src) == filepath.Clean(dst) {
+			return nil
+		}
+		if err := os.RemoveAll(dst); err != nil {
+			return err
+		}
+	}
+	if m.paste.mode == clipCut {
+		if err := MovePath(src, dst); err != nil {
+			return err
+		}
+		m.paste.undoPairs = append(m.paste.undoPairs, BulkRenameOp{
+			OldPath: dst,
+			NewPath: src,
+		})
+	} else {
+		if err := CopyPath(src, dst); err != nil {
+			return err
+		}
+	}
+	m.paste.doneCount++
+	return nil
+}
+
+func (m *Model) continuePaste() {
+	for len(m.paste.queue) > 0 {
+		src := m.paste.queue[0]
+		m.paste.queue = m.paste.queue[1:]
+		dst := filepath.Join(m.currentDir, filepath.Base(src))
+
+		if m.paste.mode == clipCut && filepath.Clean(src) == filepath.Clean(dst) {
+			m.paste.skipCount++
+			continue
+		}
+
+		if _, err := os.Lstat(dst); err == nil {
+			m.paste.conflictSrc = src
+			m.paste.conflictDst = dst
+			m.promptKind = promptConflict
+			return
+		}
+
+		if err := m.executeSinglePaste(src, dst, false); err != nil {
+			m.errMsg = fmt.Sprintf("Paste failed: %v", err)
+			m.finishPaste(true)
+			return
+		}
+	}
+	m.finishPaste(false)
+}
+
+func (m *Model) finishPaste(aborted bool) {
+	if len(m.paste.undoPairs) > 0 {
+		m.pushUndo(undoAction{
+			description: fmt.Sprintf("move of %d item(s)", len(m.paste.undoPairs)),
+			pairs:       m.paste.undoPairs,
+		})
+	}
+	if m.paste.mode == clipCut && !aborted {
+		m.clipboardMode = clipNone
+		m.clipboardPaths = nil
+	}
+	done := m.paste.doneCount
+	skipped := m.paste.skipCount
+	mode := m.paste.mode
+	m.paste = pasteState{}
+	m.closePrompt()
+	m.reloadDir()
+
+	if m.errMsg != "" {
+		return
+	}
+	verb := "Copied"
+	if mode == clipCut {
+		verb = "Moved"
+	}
+	if aborted {
+		m.statusMsg = fmt.Sprintf("Paste aborted (%s %d, skipped %d)", strings.ToLower(verb), done, skipped)
+	} else if skipped > 0 {
+		m.statusMsg = fmt.Sprintf("%s %d item(s) (%d skipped)", verb, done, skipped)
+	} else {
+		m.statusMsg = fmt.Sprintf("%s %d item(s)", verb, done)
+	}
+}
+
 func (m Model) updatePrompt(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.promptKind == promptConfirmTrash {
 		switch msg.String() {
 		case "ctrl+c":
 			return m, tea.Quit
 		case "y", "Y", "enter":
-			target := m.promptTarget
+			targets := m.promptTargets
+			if len(targets) == 0 && m.promptTarget.Path != "" {
+				targets = []Entry{m.promptTarget}
+			}
 			m.closePrompt()
 			trash := m.trashFn
 			if trash == nil {
-				trash = MoveToTrash
+				trash = MoveToTrashWithRecord
 			}
-			if err := trash(target.Path); err != nil {
-				m.errMsg = fmt.Sprintf("Trash failed: %v", err)
-			} else {
-				m.reloadDir()
-				m.statusMsg = fmt.Sprintf("Moved %q to Trash", target.Name)
+			var undoPairs []BulkRenameOp
+			trashedCount := 0
+			for _, t := range targets {
+				trashedPath, err := trash(t.Path)
+				if err != nil {
+					m.errMsg = fmt.Sprintf("Trash failed for %q: %v", t.Name, err)
+					break
+				}
+				delete(m.marked, t.Path)
+				trashedCount++
+				if trashedPath != "" {
+					undoPairs = append(undoPairs, BulkRenameOp{
+						OldPath: trashedPath,
+						NewPath: t.Path,
+					})
+				}
+			}
+			if len(undoPairs) > 0 {
+				desc := fmt.Sprintf("trash of %d item(s)", len(undoPairs))
+				if len(undoPairs) == 1 {
+					desc = fmt.Sprintf("trash of %q", filepath.Base(undoPairs[0].NewPath))
+				}
+				m.pushUndo(undoAction{description: desc, pairs: undoPairs})
+			}
+			m.reloadDir()
+			if m.errMsg == "" {
+				if trashedCount == 1 {
+					m.statusMsg = fmt.Sprintf("Moved %q to Trash", targets[0].Name)
+				} else {
+					m.statusMsg = fmt.Sprintf("Moved %d items to Trash", trashedCount)
+				}
 			}
 			return m, nil
 		case "n", "N", "esc", "q":
 			m.closePrompt()
+			return m, nil
+		}
+		return m, nil
+	}
+
+	if m.promptKind == promptConflict {
+		switch msg.String() {
+		case "ctrl+c":
+			return m, tea.Quit
+		case "o", "O":
+			src, dst := m.paste.conflictSrc, m.paste.conflictDst
+			m.promptKind = promptNone
+			if err := m.executeSinglePaste(src, dst, true); err != nil {
+				m.errMsg = fmt.Sprintf("Overwrite failed: %v", err)
+				m.finishPaste(true)
+				return m, nil
+			}
+			m.continuePaste()
+			return m, nil
+		case "s", "S":
+			m.paste.skipCount++
+			m.promptKind = promptNone
+			m.continuePaste()
+			return m, nil
+		case "r", "R":
+			src := m.paste.conflictSrc
+			dst := UniqueDestPath(m.currentDir, filepath.Base(src))
+			m.promptKind = promptNone
+			if err := m.executeSinglePaste(src, dst, false); err != nil {
+				m.errMsg = fmt.Sprintf("Rename paste failed: %v", err)
+				m.finishPaste(true)
+				return m, nil
+			}
+			m.continuePaste()
+			return m, nil
+		case "esc", "q":
+			m.finishPaste(true)
 			return m, nil
 		}
 		return m, nil
@@ -151,6 +447,7 @@ func (m Model) submitTextPrompt() (tea.Model, tea.Cmd) {
 	input := string(m.promptText)
 	kind := m.promptKind
 	target := m.promptTarget
+	targets := m.promptTargets
 	m.closePrompt()
 
 	switch kind {
@@ -178,11 +475,43 @@ func (m Model) submitTextPrompt() (tea.Model, tea.Cmd) {
 			m.errMsg = fmt.Sprintf("Rename failed: %v", err)
 			return m, nil
 		}
+		if renamed != target.Path {
+			m.pushUndo(undoAction{
+				description: fmt.Sprintf("rename %q -> %q", target.Name, filepath.Base(renamed)),
+				pairs:       []BulkRenameOp{{OldPath: renamed, NewPath: target.Path}},
+			})
+		}
 		m.reloadDir()
 		m.selectEntryByPath(renamed)
 		if renamed != target.Path {
 			m.statusMsg = fmt.Sprintf("Renamed to %q", filepath.Base(renamed))
 		}
+	case promptCompress:
+		name := strings.TrimSpace(input)
+		if name == "" {
+			m.errMsg = "Archive name cannot be empty"
+			return m, nil
+		}
+		if !IsSupportedArchive(name) {
+			name += ".zip"
+		}
+		archivePath := filepath.Join(m.currentDir, name)
+		if _, err := os.Lstat(archivePath); err == nil {
+			m.errMsg = fmt.Sprintf("%q already exists", name)
+			return m, nil
+		}
+		sources := make([]string, 0, len(targets))
+		for _, t := range targets {
+			sources = append(sources, t.Path)
+		}
+		if err := CompressArchive(archivePath, sources); err != nil {
+			m.errMsg = fmt.Sprintf("Compress failed: %v", err)
+			return m, nil
+		}
+		m.marked = make(map[string]bool)
+		m.reloadDir()
+		m.selectEntryByPath(archivePath)
+		m.statusMsg = fmt.Sprintf("Created archive %q", name)
 	}
 	return m, nil
 }
@@ -272,6 +601,15 @@ func (m Model) handleBulkRenameDone(msg bulkRenameDoneMsg) (tea.Model, tea.Cmd) 
 		return m, nil
 	}
 
+	reverseOps := make([]BulkRenameOp, len(ops))
+	for i, op := range ops {
+		reverseOps[i] = BulkRenameOp{OldPath: op.NewPath, NewPath: op.OldPath}
+	}
+	m.pushUndo(undoAction{
+		description: fmt.Sprintf("bulk rename of %d item(s)", len(ops)),
+		pairs:       reverseOps,
+	})
+
 	m.reloadDir()
 	m.statusMsg = fmt.Sprintf("Renamed %d item(s)", len(ops))
 	return m, nil
@@ -280,11 +618,25 @@ func (m Model) handleBulkRenameDone(msg bulkRenameDoneMsg) (tea.Model, tea.Cmd) 
 func (m Model) renderPromptLine(frameWidth int) string {
 	switch m.promptKind {
 	case promptConfirmTrash:
-		label := fmt.Sprintf("Move %q to Trash?  ", m.promptTarget.Name)
+		var label string
+		if len(m.promptTargets) > 1 {
+			label = fmt.Sprintf("Move %d marked items to Trash?  ", len(m.promptTargets))
+		} else {
+			label = fmt.Sprintf("Move %q to Trash?  ", m.promptTarget.Name)
+		}
 		hint := m.styles.FooterKey.Render("y)") + " Confirm  •  " + m.styles.FooterKey.Render("n/Esc)") + " Cancel"
 		return m.styles.Error.Render(label) + m.styles.Footer.Render(hint)
 
-	case promptNewFile, promptNewDir, promptRename:
+	case promptConflict:
+		name := filepath.Base(m.paste.conflictDst)
+		label := fmt.Sprintf("Conflict: %q exists  ", name)
+		opts := m.styles.FooterKey.Render("o)") + " Overwrite  •  " +
+			m.styles.FooterKey.Render("s)") + " Skip  •  " +
+			m.styles.FooterKey.Render("r)") + " Rename  •  " +
+			m.styles.FooterKey.Render("Esc)") + " Abort"
+		return m.styles.Error.Render(label) + m.styles.Footer.Render(opts)
+
+	case promptNewFile, promptNewDir, promptRename, promptCompress:
 		var prefix string
 		switch m.promptKind {
 		case promptNewFile:
@@ -293,6 +645,8 @@ func (m Model) renderPromptLine(frameWidth int) string {
 			prefix = "New folder: "
 		case promptRename:
 			prefix = "Rename: "
+		case promptCompress:
+			prefix = "Archive (.zip/.tar.gz): "
 		}
 		before := string(m.promptText[:m.promptPos])
 		after := string(m.promptText[m.promptPos:])

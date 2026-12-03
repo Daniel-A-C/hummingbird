@@ -37,6 +37,7 @@ type Styles struct {
 	KeyBadge      lipgloss.Style
 	CursorMarker  lipgloss.Style
 	CursorRow     lipgloss.Style
+	MarkBadge     lipgloss.Style
 	Meta          lipgloss.Style
 	SortPill      lipgloss.Style
 
@@ -86,6 +87,7 @@ func NewStyles(r *lipgloss.Renderer) Styles {
 		KeyBadge:      r.NewStyle().Bold(true).Foreground(lipgloss.Color("#4EC9B0")),
 		CursorMarker:  r.NewStyle().Bold(true).Foreground(lipgloss.Color("#FF7CCB")),
 		CursorRow:     r.NewStyle().Background(lipgloss.Color("#2D3047")).Bold(true),
+		MarkBadge:     r.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFB86C")),
 		Meta:          r.NewStyle().Foreground(lipgloss.Color("#6272A4")),
 		SortPill:      r.NewStyle().Foreground(lipgloss.Color("#BD93F9")).Background(lipgloss.Color("#2D3047")).Padding(0, 1),
 

@@ -13,36 +13,46 @@ import (
 // (preserving Finder "Put Back" metadata), falling back to ~/.Trash with
 // collision-safe renaming if Finder/osascript is unavailable.
 func MoveToTrash(path string) error {
+	_, err := MoveToTrashWithRecord(path)
+	return err
+}
+
+// MoveToTrashWithRecord moves path to Trash and returns the resulting path in Trash
+// so session undo can restore it cleanly.
+func MoveToTrashWithRecord(path string) (string, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if _, err := os.Lstat(absPath); err != nil {
-		return err
+		return "", err
 	}
 
 	if runtime.GOOS == "darwin" {
 		script := `on run argv
 	set targetPath to POSIX file (item 1 of argv)
-	tell application "Finder" to delete targetPath
+	tell application "Finder"
+		set trashedItem to delete targetPath
+		return POSIX path of (trashedItem as alias)
+	end tell
 end run`
 		cmd := exec.Command("osascript", "-e", script, absPath)
-		if err := cmd.Run(); err == nil {
-			return nil
+		if out, err := cmd.Output(); err == nil {
+			return strings.TrimSpace(string(out)), nil
 		}
 	}
 
 	return moveToTrashFallback(absPath)
 }
 
-func moveToTrashFallback(absPath string) error {
+func moveToTrashFallback(absPath string) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return fmt.Errorf("cannot locate home directory for Trash")
+		return "", fmt.Errorf("cannot locate home directory for Trash")
 	}
 	trashDir := filepath.Join(home, ".Trash")
 	if err := os.MkdirAll(trashDir, 0o700); err != nil {
-		return err
+		return "", err
 	}
 
 	base := filepath.Base(absPath)
@@ -56,7 +66,10 @@ func moveToTrashFallback(absPath string) error {
 		}
 		dest = filepath.Join(trashDir, fmt.Sprintf("%s %d%s", stem, i, ext))
 	}
-	return os.Rename(absPath, dest)
+	if err := os.Rename(absPath, dest); err != nil {
+		return "", err
+	}
+	return dest, nil
 }
 
 // CreatePath creates a new file or directory under baseDir, automatically creating

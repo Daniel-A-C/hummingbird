@@ -768,10 +768,12 @@ func typeString(m Model, s string) Model {
 func TestModel_CursorModeFileOpsPrompts(t *testing.T) {
 	root := setupTestDir(t)
 	m := NewModel(root, NewStyles(nil))
+	trashDir := t.TempDir()
 	var trashed []string
-	m.trashFn = func(p string) error {
+	m.trashFn = func(p string) (string, error) {
 		trashed = append(trashed, p)
-		return os.RemoveAll(p)
+		dst := filepath.Join(trashDir, filepath.Base(p))
+		return dst, os.Rename(p, dst)
 	}
 
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
@@ -829,5 +831,144 @@ func TestModel_CursorModeFileOpsPrompts(t *testing.T) {
 	m = next.(Model)
 	if len(trashed) != 1 || trashed[0] != renamedPath {
 		t.Fatalf("expected %q to be trashed, got %v", renamedPath, trashed)
+	}
+
+	// 'u' undoes the Trash operation and restores beta_v2.txt!
+	next, _ = m.Update(keyMsg('u'))
+	m = next.(Model)
+	if _, err := os.Stat(renamedPath); err != nil {
+		t.Fatalf("expected 'u' undo to restore %q: %v", renamedPath, err)
+	}
+}
+
+func TestModel_MultiSelectCopyCutPasteConflictsAndUndo(t *testing.T) {
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(srcDir, "one.txt"), []byte("111"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "two.txt"), []byte("222"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-populate a conflicting file in dstDir
+	if err := os.WriteFile(filepath.Join(dstDir, "one.txt"), []byte("OLD"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := NewModel(srcDir, NewStyles(nil))
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = next.(Model)
+
+	// Switch to Cursor Mode and mark both files with Space
+	next, _ = m.Update(specialKey(tea.KeyTab))
+	m = next.(Model)
+	next, _ = m.Update(specialKey(tea.KeySpace))
+	m = next.(Model)
+	next, _ = m.Update(specialKey(tea.KeySpace))
+	m = next.(Model)
+	if len(m.marked) != 2 {
+		t.Fatalf("expected 2 marked files, got %d", len(m.marked))
+	}
+
+	// 'Y' yanks (copies) both into clipboard queue
+	next, _ = m.Update(keyMsg('Y'))
+	m = next.(Model)
+	if m.clipboardMode != clipCopy || len(m.clipboardPaths) != 2 {
+		t.Fatalf("expected clipCopy with 2 paths, got mode=%v len=%d", m.clipboardMode, len(m.clipboardPaths))
+	}
+	if !strings.Contains(m.View(), "COPY 2") {
+		t.Errorf("expected 'COPY 2' pill in header")
+	}
+
+	// Navigate to dstDir and press 'p' -> hits conflict on one.txt
+	m.navigateTo(dstDir)
+	next, _ = m.Update(keyMsg('p'))
+	m = next.(Model)
+	if m.promptKind != promptConflict {
+		t.Fatalf("expected promptConflict on existing one.txt, got %v", m.promptKind)
+	}
+
+	// Choose 'r' (auto-rename) -> creates "one (copy).txt" and finishes copying two.txt
+	next, _ = m.Update(keyMsg('r'))
+	m = next.(Model)
+	if m.promptKind != promptNone {
+		t.Fatalf("expected paste to finish after resolving conflict, got prompt=%v", m.promptKind)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "one (copy).txt")); err != nil {
+		t.Fatalf("expected 'one (copy).txt' to be created: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "two.txt")); err != nil {
+		t.Fatalf("expected 'two.txt' to be copied: %v", err)
+	}
+	// Original one.txt in dstDir should remain untouched
+	origData, _ := os.ReadFile(filepath.Join(dstDir, "one.txt"))
+	if string(origData) != "OLD" {
+		t.Fatalf("expected original one.txt to remain 'OLD', got %q", string(origData))
+	}
+
+	// Cut two.txt from srcDir -> dstDir (conflict -> 'o' overwrite) -> 'u' undo restores it to srcDir
+	m.navigateTo(srcDir)
+	m.selectEntryByPath(filepath.Join(srcDir, "two.txt"))
+	next, _ = m.Update(keyMsg('x'))
+	m = next.(Model)
+	m.navigateTo(dstDir)
+	next, _ = m.Update(keyMsg('p'))
+	m = next.(Model)
+	if m.promptKind != promptConflict {
+		t.Fatalf("expected promptConflict when moving two.txt over existing two.txt")
+	}
+	next, _ = m.Update(keyMsg('o'))
+	m = next.(Model)
+	if _, err := os.Stat(filepath.Join(srcDir, "two.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected srcDir/two.txt to be moved away")
+	}
+
+	// Undo move restores two.txt back to srcDir
+	next, _ = m.Update(keyMsg('u'))
+	m = next.(Model)
+	if _, err := os.Stat(filepath.Join(srcDir, "two.txt")); err != nil {
+		t.Fatalf("expected undo to restore srcDir/two.txt: %v", err)
+	}
+}
+
+func TestArchives_ZipAndTarGzRoundTrip(t *testing.T) {
+	srcDir := t.TempDir()
+	sub := filepath.Join(srcDir, "pkg")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "hello.txt"), []byte("archive-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// .zip round-trip
+	zipPath := filepath.Join(srcDir, "bundle.zip")
+	if err := CompressArchive(zipPath, []string{sub}); err != nil {
+		t.Fatalf("CompressArchive zip failed: %v", err)
+	}
+	zipOut := t.TempDir()
+	n, err := ExtractArchive(zipPath, zipOut)
+	if err != nil || n != 1 {
+		t.Fatalf("ExtractArchive zip failed: n=%d err=%v", n, err)
+	}
+	gotZip, _ := os.ReadFile(filepath.Join(zipOut, "pkg", "hello.txt"))
+	if string(gotZip) != "archive-data" {
+		t.Fatalf("zip content mismatch: %q", string(gotZip))
+	}
+
+	// .tar.gz round-trip
+	tgzPath := filepath.Join(srcDir, "bundle.tar.gz")
+	if err := CompressArchive(tgzPath, []string{sub}); err != nil {
+		t.Fatalf("CompressArchive tar.gz failed: %v", err)
+	}
+	tgzOut := t.TempDir()
+	n, err = ExtractArchive(tgzPath, tgzOut)
+	if err != nil || n != 1 {
+		t.Fatalf("ExtractArchive tar.gz failed: n=%d err=%v", n, err)
+	}
+	gotTgz, _ := os.ReadFile(filepath.Join(tgzOut, "pkg", "hello.txt"))
+	if string(gotTgz) != "archive-data" {
+		t.Fatalf("tar.gz content mismatch: %q", string(gotTgz))
 	}
 }

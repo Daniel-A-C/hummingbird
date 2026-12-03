@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -45,8 +46,14 @@ type Model struct {
 	promptText     []rune
 	promptPos      int
 	promptTarget   Entry
+	promptTargets  []Entry
+	marked         map[string]bool
+	clipboardMode  clipboardMode
+	clipboardPaths []string
+	paste          pasteState
+	undoStack      []undoAction
 	statusMsg      string
-	trashFn        func(string) error
+	trashFn        func(string) (string, error)
 	history        []string
 	historyIdx     int
 	prevDir        string
@@ -525,10 +532,54 @@ func (m Model) updateCursorMode(key string) (tea.Model, tea.Cmd) {
 	case "B":
 		return m.startBulkRename()
 	case "d", "delete":
+		targets := m.targetEntries()
+		if len(targets) > 0 {
+			m.openPrompt(promptConfirmTrash, "", 0, targets[0])
+			m.promptTargets = targets
+		}
+	case " ":
+		m.toggleMarkCurrent()
+	case "V":
+		m.toggleMarkAll()
+	case "Y":
+		m.yankTargets(clipCopy)
+	case "x":
+		m.yankTargets(clipCut)
+	case "X":
+		if len(m.clipboardPaths) > 0 {
+			m.clipboardMode = clipNone
+			m.clipboardPaths = nil
+			m.statusMsg = "Cleared clipboard"
+		}
+	case "p":
+		m.startPaste()
+	case "z":
+		targets := m.targetEntries()
+		if len(targets) > 0 {
+			defaultName := targets[0].Name + ".zip"
+			if len(targets) > 1 {
+				defaultName = "archive.zip"
+			}
+			m.openPrompt(promptCompress, defaultName, RenameStemLen(defaultName, false), targets[0])
+			m.promptTargets = targets
+		}
+	case "Z":
 		if m.cursor >= 0 && m.cursor < len(m.entries) {
 			entry := m.entries[m.cursor]
-			m.openPrompt(promptConfirmTrash, "", 0, entry)
+			if !IsSupportedArchive(entry.Name) {
+				m.errMsg = fmt.Sprintf("%q is not a .zip or .tar.gz archive", entry.Name)
+			} else {
+				count, err := ExtractArchive(entry.Path, m.currentDir)
+				if err != nil {
+					m.errMsg = fmt.Sprintf("Extract failed: %v", err)
+				} else {
+					m.reloadDir()
+					m.statusMsg = fmt.Sprintf("Extracted %d file(s) from %q", count, entry.Name)
+				}
+			}
 		}
+	case "u":
+		m.performUndo()
 	}
 	return m, nil
 }
@@ -608,6 +659,16 @@ func (m Model) renderHeader(frameWidth int) string {
 	if m.showHidden {
 		pills = append(pills, m.styles.WarnPill.Render("HIDDEN"))
 	}
+	if len(m.marked) > 0 {
+		pills = append(pills, m.styles.WarnPill.Render(fmt.Sprintf("%d MARKED", len(m.marked))))
+	}
+	if len(m.clipboardPaths) > 0 {
+		if m.clipboardMode == clipCut {
+			pills = append(pills, m.styles.WarnPill.Render(fmt.Sprintf("CUT %d", len(m.clipboardPaths))))
+		} else {
+			pills = append(pills, m.styles.PagePill.Render(fmt.Sprintf("COPY %d", len(m.clipboardPaths))))
+		}
+	}
 	right := strings.Join(pills, " ")
 
 	return renderSplitLine(left, right, frameWidth)
@@ -680,10 +741,16 @@ func (m Model) renderEntries(frameWidth int) string {
 
 		absIdx := start + i
 		isSelected := m.mode == modeCursor && absIdx == m.cursor
+		isMarked := m.marked[entry.Path]
 
 		lead := "  "
-		if isSelected {
+		switch {
+		case isSelected && isMarked:
+			lead = m.styles.CursorMarker.Render("▸") + m.styles.MarkBadge.Render("●")
+		case isSelected:
 			lead = m.styles.CursorMarker.Render("▸") + " "
+		case isMarked:
+			lead = m.styles.MarkBadge.Render("●") + " "
 		}
 
 		iconPrefix := ""
@@ -758,6 +825,25 @@ func (m Model) renderStatusLine(frameWidth int) string {
 	if m.statusMsg != "" {
 		return m.styles.ActivePill.Render("✓") + " " + m.styles.Muted.Render(truncateToWidth(m.statusMsg, frameWidth-4))
 	}
+	if len(m.clipboardPaths) > 0 {
+		tag := "COPY"
+		pillStyle := m.styles.PagePill
+		if m.clipboardMode == clipCut {
+			tag = "CUT"
+			pillStyle = m.styles.WarnPill
+		}
+		names := make([]string, 0, len(m.clipboardPaths))
+		for _, p := range m.clipboardPaths {
+			names = append(names, filepath.Base(p))
+		}
+		prefix := pillStyle.Render(fmt.Sprintf("%s %d", tag, len(m.clipboardPaths))) + " "
+		summary := strings.Join(names, ", ")
+		avail := frameWidth - lipgloss.Width(prefix)
+		if avail < 8 {
+			avail = 8
+		}
+		return prefix + m.styles.Muted.Render(truncateToWidth(summary, avail))
+	}
 	return ""
 }
 
@@ -769,6 +855,13 @@ func (m Model) renderFooter(frameWidth int) string {
 				m.styles.FooterKey.Render("y/Enter)") + " Move to Trash",
 				m.styles.FooterKey.Render("n/Esc)") + " Cancel",
 			}
+		} else if m.promptKind == promptConflict {
+			parts = []string{
+				m.styles.FooterKey.Render("o)") + " Overwrite",
+				m.styles.FooterKey.Render("s)") + " Skip",
+				m.styles.FooterKey.Render("r)") + " Rename",
+				m.styles.FooterKey.Render("Esc)") + " Abort",
+			}
 		} else {
 			parts = []string{
 				m.styles.FooterKey.Render("Enter)") + " Confirm",
@@ -779,11 +872,11 @@ func (m Model) renderFooter(frameWidth int) string {
 	} else if m.mode == modeCursor {
 		parts = []string{
 			m.styles.FooterKey.Render("Tab)") + " Hints",
-			m.styles.FooterKey.Render("n/N)") + " New",
-			m.styles.FooterKey.Render("c/B)") + " Rename",
-			m.styles.FooterKey.Render("d)") + " Trash",
-			m.styles.FooterKey.Render("Enter/l)") + " Open",
-			m.styles.FooterKey.Render("h/e)") + " Parent",
+			m.styles.FooterKey.Render("Space)") + " Mark",
+			m.styles.FooterKey.Render("Y/x/p)") + " Copy/Cut/Paste",
+			m.styles.FooterKey.Render("n/c/d)") + " New/Ren/Trash",
+			m.styles.FooterKey.Render("z/Z)") + " Zip",
+			m.styles.FooterKey.Render("u)") + " Undo",
 		}
 		if m.totalPages() > 1 {
 			parts = append(parts, m.styles.FooterKey.Render("[/])")+" Page")
