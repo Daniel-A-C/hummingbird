@@ -972,3 +972,113 @@ func TestArchives_ZipAndTarGzRoundTrip(t *testing.T) {
 		t.Fatalf("tar.gz content mismatch: %q", string(gotTgz))
 	}
 }
+
+func TestSearch_LiveFilterReassignsHints(t *testing.T) {
+	root := setupTestDir(t)
+	m := NewModel(root, NewStyles(nil))
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = next.(Model)
+
+	// Press '/' (since <20 items, opens live filter directly in Hint Mode)
+	next, _ = m.Update(keyMsg('/'))
+	m = next.(Model)
+	if m.promptKind != promptFilter {
+		t.Fatalf("expected promptFilter after '/', got %v", m.promptKind)
+	}
+
+	// Type "beta" -> live filters to only beta.txt
+	m = typeString(m, "beta")
+	if len(m.entries) != 1 || m.entries[0].Name != "beta.txt" {
+		t.Fatalf("expected live filter to narrow to [beta.txt], got %+v", m.entries)
+	}
+
+	// Enter locks filter and returns to Hint Mode with FILTER pill
+	next, _ = m.Update(specialKey(tea.KeyEnter))
+	m = next.(Model)
+	if m.promptKind != promptNone || m.filterQuery != "beta" {
+		t.Fatalf("expected locked filter 'beta'")
+	}
+	if !strings.Contains(m.View(), "FILTER: beta") {
+		t.Errorf("expected FILTER pill in header")
+	}
+
+	// Pressing 'a' now selects beta.txt directly!
+	next, cmd := m.Update(keyMsg('a'))
+	if cmd == nil {
+		t.Fatalf("expected tea.Quit when pressing 'a' on filtered beta.txt")
+	}
+	m = next.(Model)
+	if m.ResultPath() != filepath.Join(root, "beta.txt") {
+		t.Fatalf("expected ResultPath beta.txt, got %q", m.ResultPath())
+	}
+}
+
+func TestSearch_FuzzyFindGitignoreAndGrepLineJump(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("ignored_dir/\n*.log\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "ignored_dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "ignored_dir", "secret.txt"), []byte("needle_ignored"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetFile := filepath.Join(root, "src", "engine.go")
+	if err := os.WriteFile(targetFile, []byte("package main\n\n// needle_token here\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// WalkFiles respects .gitignore by default
+	walked := WalkFiles(root, true, false, 100)
+	for _, r := range walked {
+		if strings.Contains(r.RelPath, "ignored_dir") {
+			t.Fatalf("expected ignored_dir to be skipped when respectGitignore=true, got %+v", r)
+		}
+	}
+
+	// WalkFiles includes ignored_dir when respectGitignore=false
+	walkedAll := WalkFiles(root, false, false, 100)
+	foundIgnored := false
+	for _, r := range walkedAll {
+		if strings.HasSuffix(r.RelPath, "secret.txt") {
+			foundIgnored = true
+		}
+	}
+	if !foundIgnored {
+		t.Fatalf("expected secret.txt to appear when respectGitignore=false")
+	}
+
+	// Pure-Go grep finds needle_token at line 3
+	grepHits := grepPureGo(root, "needle_token", true, false, 50)
+	if len(grepHits) != 1 || grepHits[0].Line != 3 {
+		t.Fatalf("expected 1 grep hit at line 3, got %+v", grepHits)
+	}
+
+	// Interactive Ctrl+G search modal -> type needle_token -> Enter quits with path:3
+	m := NewModel(root, NewStyles(nil))
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = next.(Model)
+
+	next, _ = m.Update(specialKey(tea.KeyCtrlG))
+	m = next.(Model)
+	if m.view != viewSearch || m.searchMode != searchGrep {
+		t.Fatalf("expected grep search view after Ctrl+G")
+	}
+	m = typeString(m, "needle_token")
+	if len(m.searchResults) != 1 {
+		t.Fatalf("expected 1 grep search result, got %d", len(m.searchResults))
+	}
+	next, cmd := m.Update(specialKey(tea.KeyEnter))
+	if cmd == nil {
+		t.Fatalf("expected tea.Quit on Enter over grep match")
+	}
+	m = next.(Model)
+	want := targetFile + ":3"
+	if m.ResultPath() != want {
+		t.Fatalf("expected ResultPath %q, got %q", want, m.ResultPath())
+	}
+}

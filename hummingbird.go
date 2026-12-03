@@ -18,6 +18,7 @@ type viewMode int
 const (
 	viewBrowse viewMode = iota
 	viewSettings
+	viewSearch
 )
 
 type inputMode int
@@ -29,43 +30,53 @@ const (
 
 // Model holds all application state for the Bubble Tea TUI.
 type Model struct {
-	currentDir     string
-	entries        []Entry
-	showHidden     bool
-	showHints      bool
-	sortField      SortField
-	sortDesc       bool
-	foldersFirst   bool
-	iconMode       IconMode
-	config         Config
-	configPath     string
-	settingsCursor int
-	settingsStatus string
-	settingsErr    string
-	promptKind     promptKind
-	promptText     []rune
-	promptPos      int
-	promptTarget   Entry
-	promptTargets  []Entry
-	marked         map[string]bool
-	clipboardMode  clipboardMode
-	clipboardPaths []string
-	paste          pasteState
-	undoStack      []undoAction
-	statusMsg      string
-	trashFn        func(string) (string, error)
-	history        []string
-	historyIdx     int
-	prevDir        string
-	selectedFile   string
-	errMsg         string
-	view           viewMode
-	mode           inputMode
-	page           int
-	cursor         int
-	width          int
-	height         int
-	styles         Styles
+	currentDir          string
+	allEntries          []Entry
+	entries             []Entry
+	filterQuery         string
+	showHidden          bool
+	showHints           bool
+	sortField           SortField
+	sortDesc            bool
+	foldersFirst        bool
+	iconMode            IconMode
+	config              Config
+	configPath          string
+	settingsCursor      int
+	settingsStatus      string
+	settingsErr         string
+	promptKind          promptKind
+	promptText          []rune
+	promptPos           int
+	promptTarget        Entry
+	promptTargets       []Entry
+	marked              map[string]bool
+	clipboardMode       clipboardMode
+	clipboardPaths      []string
+	paste               pasteState
+	undoStack           []undoAction
+	searchMode          searchMode
+	searchQuery         []rune
+	searchPos           int
+	searchCursor        int
+	searchRespectIgnore bool
+	searchAllFiles      []SearchResult
+	searchResults       []SearchResult
+	statusMsg           string
+	trashFn             func(string) (string, error)
+	history             []string
+	historyIdx          int
+	prevDir             string
+	selectedFile        string
+	selectedLine        int
+	errMsg              string
+	view                viewMode
+	mode                inputMode
+	page                int
+	cursor              int
+	width               int
+	height              int
+	styles              Styles
 }
 
 // NewModel initializes a Model starting in startDir with default in-memory settings.
@@ -134,9 +145,13 @@ func (m *Model) applyConfig(cfg Config) {
 }
 
 // ResultPath returns the path to emit on stdout when Hummingbird exits:
-// the selected file path if a file was chosen, otherwise the current directory.
+// the selected file path (with ":line" suffix for grep line jumps) if a file was
+// chosen, otherwise the current directory.
 func (m Model) ResultPath() string {
 	if m.selectedFile != "" {
+		if m.selectedLine > 0 {
+			return fmt.Sprintf("%s:%d", m.selectedFile, m.selectedLine)
+		}
 		return m.selectedFile
 	}
 	return m.currentDir
@@ -225,7 +240,12 @@ func (m *Model) clampPagination() {
 }
 
 func (m *Model) applySort() {
-	SortEntries(m.entries, m.sortField, m.sortDesc, m.foldersFirst)
+	SortEntries(m.allEntries, m.sortField, m.sortDesc, m.foldersFirst)
+	m.applyFilter()
+}
+
+func (m *Model) applyFilter() {
+	m.entries = FilterEntries(m.allEntries, m.filterQuery)
 	m.clampPagination()
 }
 
@@ -239,13 +259,14 @@ func (m *Model) cycleSortField() {
 func (m *Model) reloadDir() {
 	entries, err := ReadDirEntries(m.currentDir, m.showHidden)
 	if err != nil {
+		m.allEntries = nil
 		m.entries = nil
 		m.page = 0
 		m.cursor = 0
 		m.errMsg = fmt.Sprintf("Error reading directory: %v", err)
 		return
 	}
-	m.entries = entries
+	m.allEntries = entries
 	m.errMsg = ""
 	m.applySort()
 }
@@ -257,7 +278,8 @@ func (m *Model) loadDir(dir string) bool {
 		return false
 	}
 	m.currentDir = dir
-	m.entries = entries
+	m.allEntries = entries
+	m.filterQuery = ""
 	m.page = 0
 	m.cursor = 0
 	m.errMsg = ""
@@ -383,6 +405,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.view == viewSettings {
 			return m.updateSettings(msg)
 		}
+		if m.view == viewSearch {
+			return m.updateSearch(msg)
+		}
 		if m.promptKind != promptNone {
 			return m.updatePrompt(msg)
 		}
@@ -397,8 +422,24 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	// Shared keys across both Hint Mode and Cursor Mode
 	switch key {
-	case "esc", "ctrl+c", "q":
+	case "ctrl+c", "q":
 		return m, tea.Quit
+	case "esc":
+		if m.filterQuery != "" {
+			m.filterQuery = ""
+			m.applyFilter()
+			return m, nil
+		}
+		return m, tea.Quit
+	case "ctrl+f":
+		m.openPrompt(promptFilter, m.filterQuery, len([]rune(m.filterQuery)), Entry{})
+		return m, nil
+	case "ctrl+p":
+		m.openSearch(searchFuzzy)
+		return m, nil
+	case "ctrl+g":
+		m.openSearch(searchGrep)
+		return m, nil
 	case "tab":
 		if m.mode == modeHint {
 			m.mode = modeCursor
@@ -487,6 +528,12 @@ func (m Model) updateHintMode(key string) (tea.Model, tea.Cmd) {
 			if m.openEntry(target) {
 				return m, tea.Quit
 			}
+			return m, nil
+		}
+		// When '/' is not mapped to a 20th entry on the current page, open live filter.
+		if key == "/" {
+			m.openPrompt(promptFilter, m.filterQuery, len([]rune(m.filterQuery)), Entry{})
+			return m, nil
 		}
 	}
 
@@ -578,6 +625,8 @@ func (m Model) updateCursorMode(key string) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
+	case "/":
+		m.openPrompt(promptFilter, m.filterQuery, len([]rune(m.filterQuery)), Entry{})
 	case "u":
 		m.performUndo()
 	}
@@ -586,9 +635,12 @@ func (m Model) updateCursorMode(key string) (tea.Model, tea.Cmd) {
 
 func (m Model) View() string {
 	var frame string
-	if m.view == viewSettings {
+	switch m.view {
+	case viewSettings:
 		frame = m.renderSettingsView()
-	} else {
+	case viewSearch:
+		frame = m.renderSearchView()
+	default:
 		frame = m.renderBrowseView()
 	}
 
@@ -655,6 +707,9 @@ func (m Model) renderHeader(frameWidth int) string {
 		pills = append(pills, m.styles.CursorPill.Render("CURSOR"))
 	} else {
 		pills = append(pills, m.styles.ModePill.Render("HINT"))
+	}
+	if m.filterQuery != "" {
+		pills = append(pills, m.styles.ActivePill.Render("FILTER: "+truncateToWidth(m.filterQuery, 12)))
 	}
 	if m.showHidden {
 		pills = append(pills, m.styles.WarnPill.Render("HIDDEN"))
@@ -891,9 +946,9 @@ func (m Model) renderFooter(frameWidth int) string {
 		}
 		parts = append(parts,
 			m.styles.FooterKey.Render("e)")+" Parent",
+			m.styles.FooterKey.Render("^F/)")+" Filter",
+			m.styles.FooterKey.Render("^P/^G)")+" Find/Grep",
 			m.styles.FooterKey.Render("o/r)")+" Sort",
-			m.styles.FooterKey.Render("</>)")+" Hist",
-			m.styles.FooterKey.Render("~/-)")+" Home/Prev",
 			m.styles.FooterKey.Render("?)")+" Settings",
 			m.styles.FooterKey.Render("q)")+" Quit",
 		)

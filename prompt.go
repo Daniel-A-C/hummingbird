@@ -20,6 +20,7 @@ const (
 	promptConfirmTrash
 	promptCompress
 	promptConflict
+	promptFilter
 )
 
 type clipboardMode int
@@ -386,9 +387,17 @@ func (m Model) updatePrompt(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case tea.KeyCtrlC:
 		return m, tea.Quit
 	case tea.KeyEsc:
+		if m.promptKind == promptFilter {
+			m.filterQuery = ""
+			m.applyFilter()
+		}
 		m.closePrompt()
 		return m, nil
 	case tea.KeyEnter:
+		if m.promptKind == promptFilter {
+			m.closePrompt()
+			return m, nil
+		}
 		return m.submitTextPrompt()
 	case tea.KeyLeft:
 		if m.promptPos > 0 {
@@ -409,26 +418,38 @@ func (m Model) updatePrompt(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case tea.KeyCtrlU:
 		m.promptText = m.promptText[m.promptPos:]
 		m.promptPos = 0
+		m.syncLiveFilter()
 		return m, nil
 	case tea.KeyBackspace:
 		if m.promptPos > 0 {
 			m.promptText = append(m.promptText[:m.promptPos-1], m.promptText[m.promptPos:]...)
 			m.promptPos--
+			m.syncLiveFilter()
 		}
 		return m, nil
 	case tea.KeyDelete:
 		if m.promptPos < len(m.promptText) {
 			m.promptText = append(m.promptText[:m.promptPos], m.promptText[m.promptPos+1:]...)
+			m.syncLiveFilter()
 		}
 		return m, nil
 	case tea.KeySpace:
 		m.insertPromptRunes([]rune{' '})
+		m.syncLiveFilter()
 		return m, nil
 	case tea.KeyRunes:
 		m.insertPromptRunes(msg.Runes)
+		m.syncLiveFilter()
 		return m, nil
 	}
 	return m, nil
+}
+
+func (m *Model) syncLiveFilter() {
+	if m.promptKind == promptFilter {
+		m.filterQuery = string(m.promptText)
+		m.applyFilter()
+	}
 }
 
 func (m *Model) insertPromptRunes(rs []rune) {
@@ -636,7 +657,7 @@ func (m Model) renderPromptLine(frameWidth int) string {
 			m.styles.FooterKey.Render("Esc)") + " Abort"
 		return m.styles.Error.Render(label) + m.styles.Footer.Render(opts)
 
-	case promptNewFile, promptNewDir, promptRename, promptCompress:
+	case promptNewFile, promptNewDir, promptRename, promptCompress, promptFilter:
 		var prefix string
 		switch m.promptKind {
 		case promptNewFile:
@@ -647,6 +668,8 @@ func (m Model) renderPromptLine(frameWidth int) string {
 			prefix = "Rename: "
 		case promptCompress:
 			prefix = "Archive (.zip/.tar.gz): "
+		case promptFilter:
+			prefix = "Filter: "
 		}
 		before := string(m.promptText[:m.promptPos])
 		after := string(m.promptText[m.promptPos:])

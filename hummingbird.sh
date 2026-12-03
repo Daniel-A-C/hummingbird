@@ -48,38 +48,52 @@ hummingbird() {
     elif [ -d "$hb_selection" ]; then
         # A directory was returned: move the shell there.
         cd "$hb_selection" || return 1
-    elif [ -f "$hb_selection" ]; then
-        # A file was selected: move to its directory, then maybe open it.
-        local dir_of_file filename
-        dir_of_file="$(dirname "$hb_selection")"
-        filename="$(basename "$hb_selection")"
-
-        if [ -d "$dir_of_file" ]; then
-            cd "$dir_of_file" || return 1
-        else
-            echo "hummingbird: could not determine directory for '$hb_selection'." >&2
+    else
+        # Check for "path:line" returned by content grep, or a plain file path.
+        local target_file="$hb_selection"
+        local target_line=""
+        if [[ "$hb_selection" =~ ^(.+):([0-9]+)$ ]] && [ -f "${BASH_REMATCH[1]:-${match[1]:-}}" ]; then
+            target_file="${BASH_REMATCH[1]:-${match[1]:-}}"
+            target_line="${BASH_REMATCH[2]:-${match[2]:-}}"
         fi
 
-        if [ -x "$filename" ]; then
-            # Executable files are not opened in an editor, we only cd to them.
-            :
-        else
-            local editor="${HUMMINGBIRD_EDITOR:-${EDITOR:-}}"
-            if [ -z "$editor" ]; then
-                if command -v nvim >/dev/null 2>&1; then
-                    editor="nvim"
-                elif command -v vim >/dev/null 2>&1; then
-                    editor="vim"
+        if [ -f "$target_file" ]; then
+            # A file was selected: move to its directory, then maybe open it.
+            local dir_of_file filename
+            dir_of_file="$(dirname "$target_file")"
+            filename="$(basename "$target_file")"
+
+            if [ -d "$dir_of_file" ]; then
+                cd "$dir_of_file" || return 1
+            else
+                echo "hummingbird: could not determine directory for '$target_file'." >&2
+            fi
+
+            if [ -x "$filename" ] && [ -z "$target_line" ]; then
+                # Executable files are not opened in an editor, we only cd to them.
+                :
+            else
+                local editor="${HUMMINGBIRD_EDITOR:-${EDITOR:-}}"
+                if [ -z "$editor" ]; then
+                    if command -v nvim >/dev/null 2>&1; then
+                        editor="nvim"
+                    elif command -v vim >/dev/null 2>&1; then
+                        editor="vim"
+                    fi
+                fi
+                if [ -n "$editor" ]; then
+                    if [ -n "$target_line" ]; then
+                        "$editor" "+$target_line" "$filename"
+                    else
+                        "$editor" "$filename"
+                    fi
+                else
+                    echo "hummingbird: no editor found (set \$EDITOR)." >&2
                 fi
             fi
-            if [ -n "$editor" ]; then
-                "$editor" "$filename"
-            else
-                echo "hummingbird: no editor found (set \$EDITOR)." >&2
-            fi
+        else
+            echo "hummingbird returned: '$hb_selection'. Not a recognized file or directory." >&2
         fi
-    else
-        echo "hummingbird returned: '$hb_selection'. Not a recognized file or directory." >&2
     fi
 
     clear
