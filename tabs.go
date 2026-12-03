@@ -143,7 +143,11 @@ func (m *Model) toggleBookmarkCurrentDir() {
 }
 
 func (m *Model) refreshSidebarPlaces() {
-	m.sidebarPlaces = BuildSidebarPlaces(m.config.Bookmarks, m.frecency)
+	places := BuildSidebarPlaces(m.config.Bookmarks, m.frecency)
+	if m.fs != nil && m.fs.Remote != nil {
+		places = append(places, DiscoverRclonePlaces(m.fs.Remote)...)
+	}
+	m.sidebarPlaces = places
 	if m.sidebarCursor >= len(m.sidebarPlaces) {
 		m.sidebarCursor = 0
 	}
@@ -196,7 +200,12 @@ func (m Model) renderTabBar(frameWidth int) string {
 	m.syncActiveTab()
 	parts := make([]string, 0, len(m.tabs))
 	for i, tab := range m.tabs {
-		name := filepath.Base(tab.currentDir)
+		var name string
+		if IsRemotePath(tab.currentDir) {
+			name = RemoteBaseName(tab.currentDir)
+		} else {
+			name = filepath.Base(tab.currentDir)
+		}
 		if name == "" || name == "." {
 			name = tab.currentDir
 		}

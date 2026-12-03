@@ -1409,3 +1409,93 @@ func TestCloud_DiscoveryPlaceholdersAndBrctlActions(t *testing.T) {
 		t.Fatalf("expected brctl hooks on %q, got download=%q evict=%q", placeholder, downloaded, evicted)
 	}
 }
+
+func TestRcloneFS_RemoteBrowsingAndCrossFSCopy(t *testing.T) {
+	// Path helpers
+	if !IsRemotePath("gdrive:") || !IsRemotePath("s3:my-bucket/logs") || IsRemotePath("/Users/me") {
+		t.Fatalf("IsRemotePath mismatch")
+	}
+	if got := JoinRemotePath("gdrive:", "docs"); got != "gdrive:docs" {
+		t.Fatalf("JoinRemotePath: want gdrive:docs, got %q", got)
+	}
+	if got := ParentRemotePath("gdrive:docs/2026"); got != "gdrive:docs" {
+		t.Fatalf("ParentRemotePath: want gdrive:docs, got %q", got)
+	}
+	if got := ParentRemotePath("gdrive:docs"); got != "gdrive:" {
+		t.Fatalf("ParentRemotePath root: want gdrive:, got %q", got)
+	}
+
+	// Mocked RcloneFS
+	var copiedArgs []string
+	mockRclone := &RcloneFS{
+		runner: func(args ...string) ([]byte, error) {
+			switch args[0] {
+			case "listremotes":
+				return []byte("gdrive:\ns3:\n"), nil
+			case "lsjson":
+				dir := args[len(args)-1]
+				if dir == "gdrive:" {
+					return []byte(`[{"Path":"docs","Name":"docs","Size":-1,"ModTime":"2026-12-01T10:00:00Z","IsDir":true}]`), nil
+				}
+				return []byte(`[{"Path":"report.pdf","Name":"report.pdf","Size":2048,"ModTime":"2026-12-02T12:00:00Z","IsDir":false}]`), nil
+			case "copyto":
+				copiedArgs = append([]string(nil), args...)
+				return nil, nil
+			}
+			return nil, nil
+		},
+	}
+
+	// Sidebar remote discovery
+	remotes := DiscoverRclonePlaces(mockRclone)
+	if len(remotes) != 2 || remotes[0].Path != "gdrive:" || remotes[0].Section != "Remotes" {
+		t.Fatalf("unexpected rclone sidebar places: %+v", remotes)
+	}
+
+	localDir := t.TempDir()
+	m := NewModel(localDir, NewStyles(nil))
+	m.fs = NewRouterFS(mockRclone)
+	m.refreshSidebarPlaces()
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = next.(Model)
+
+	// Navigate to gdrive: -> enter docs/ -> verify REMOTE pill & entries
+	m.navigateTo("gdrive:")
+	if m.currentDir != "gdrive:" || len(m.entries) != 1 || !m.entries[0].IsDir {
+		t.Fatalf("unexpected gdrive: listing: dir=%q entries=%+v", m.currentDir, m.entries)
+	}
+	if !strings.Contains(m.View(), "REMOTE") {
+		t.Errorf("expected REMOTE pill when browsing rclone remote")
+	}
+
+	// Hint 'a' enters gdrive:docs
+	next, _ = m.Update(keyMsg('a'))
+	m = next.(Model)
+	if m.currentDir != "gdrive:docs" || len(m.entries) != 1 || m.entries[0].Name != "report.pdf" {
+		t.Fatalf("unexpected gdrive:docs listing: dir=%q entries=%+v", m.currentDir, m.entries)
+	}
+
+	// Switch to Cursor Mode, yank remote report.pdf, navigate to localDir, paste -> calls rclone copyto
+	next, _ = m.Update(specialKey(tea.KeyTab))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg('Y'))
+	m = next.(Model)
+	m.navigateTo(localDir)
+	next, _ = m.Update(keyMsg('p'))
+	m = next.(Model)
+	wantDst := filepath.Join(localDir, "report.pdf")
+	if len(copiedArgs) != 3 || copiedArgs[0] != "copyto" || copiedArgs[1] != "gdrive:docs/report.pdf" || copiedArgs[2] != wantDst {
+		t.Fatalf("expected rclone copyto gdrive:docs/report.pdf -> %s, got %v", wantDst, copiedArgs)
+	}
+
+	// Navigating back to gdrive:docs and quitting safely returns lastLocalDir (localDir)
+	m.navigateTo("gdrive:docs")
+	next, _ = m.Update(keyMsg('e'))
+	m = next.(Model)
+	if m.currentDir != "gdrive:" {
+		t.Fatalf("expected 'e' from gdrive:docs to return to gdrive:, got %q", m.currentDir)
+	}
+	if m.ResultPath() != localDir {
+		t.Fatalf("expected ResultPath while on remote to fall back to lastLocalDir %q, got %q", localDir, m.ResultPath())
+	}
+}

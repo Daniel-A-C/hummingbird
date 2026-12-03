@@ -205,6 +205,19 @@ func (m *Model) startPaste() {
 }
 
 func (m *Model) executeSinglePaste(src, dst string, overwrite bool) error {
+	if IsRemotePath(src) || IsRemotePath(dst) {
+		if m.paste.mode == clipCut {
+			if err := m.activeFS().Move(src, dst); err != nil {
+				return err
+			}
+		} else {
+			if err := m.activeFS().Copy(src, dst); err != nil {
+				return err
+			}
+		}
+		m.paste.doneCount++
+		return nil
+	}
 	if overwrite {
 		if filepath.Clean(src) == filepath.Clean(dst) {
 			return nil
@@ -234,18 +247,28 @@ func (m *Model) continuePaste() {
 	for len(m.paste.queue) > 0 {
 		src := m.paste.queue[0]
 		m.paste.queue = m.paste.queue[1:]
-		dst := filepath.Join(m.currentDir, filepath.Base(src))
 
-		if m.paste.mode == clipCut && filepath.Clean(src) == filepath.Clean(dst) {
+		base := filepath.Base(src)
+		if IsRemotePath(src) {
+			base = RemoteBaseName(src)
+		}
+		dst := filepath.Join(m.currentDir, base)
+		if IsRemotePath(m.currentDir) {
+			dst = JoinRemotePath(m.currentDir, base)
+		}
+
+		if m.paste.mode == clipCut && src == dst {
 			m.paste.skipCount++
 			continue
 		}
 
-		if _, err := os.Lstat(dst); err == nil {
-			m.paste.conflictSrc = src
-			m.paste.conflictDst = dst
-			m.promptKind = promptConflict
-			return
+		if !IsRemotePath(dst) {
+			if _, err := os.Lstat(dst); err == nil {
+				m.paste.conflictSrc = src
+				m.paste.conflictDst = dst
+				m.promptKind = promptConflict
+				return
+			}
 		}
 
 		if err := m.executeSinglePaste(src, dst, false); err != nil {
@@ -309,6 +332,15 @@ func (m Model) updatePrompt(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			var undoPairs []BulkRenameOp
 			trashedCount := 0
 			for _, t := range targets {
+				if IsRemotePath(t.Path) {
+					if err := m.activeFS().Delete(t.Path, t.IsDir); err != nil {
+						m.errMsg = fmt.Sprintf("Remote delete failed for %q: %v", t.Name, err)
+						break
+					}
+					delete(m.marked, t.Path)
+					trashedCount++
+					continue
+				}
 				trashedPath, err := trash(t.Path)
 				if err != nil {
 					m.errMsg = fmt.Sprintf("Trash failed for %q: %v", t.Name, err)
@@ -482,6 +514,16 @@ func (m Model) submitTextPrompt() (tea.Model, tea.Cmd) {
 		m.selectEntryByPath(created)
 		m.statusMsg = fmt.Sprintf("Created %s", strings.TrimSpace(input))
 	case promptNewDir:
+		if IsRemotePath(m.currentDir) {
+			target := JoinRemotePath(m.currentDir, strings.TrimSpace(input))
+			if err := m.activeFS().Mkdir(target); err != nil {
+				m.errMsg = fmt.Sprintf("Create remote folder failed: %v", err)
+				return m, nil
+			}
+			m.reloadDir()
+			m.statusMsg = fmt.Sprintf("Created folder %s", strings.TrimSpace(input))
+			return m, nil
+		}
 		created, err := CreatePath(m.currentDir, input, true)
 		if err != nil {
 			m.errMsg = fmt.Sprintf("Create folder failed: %v", err)

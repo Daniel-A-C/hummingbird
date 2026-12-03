@@ -60,6 +60,8 @@ type Model struct {
 	copyFileFn          func(path string) error
 	cloudDownloadFn     func(path string) error
 	cloudEvictFn        func(path string) error
+	fs                  *RouterFS
+	lastLocalDir        string
 	config              Config
 	configPath          string
 	settingsCursor      int
@@ -119,6 +121,7 @@ func NewModelWithConfig(startDir string, cfg Config, configPath string, styles S
 
 	m := Model{
 		currentDir:   startDir,
+		lastLocalDir: startDir,
 		showHidden:   cfg.ShowHidden,
 		showHints:    cfg.ShowHints,
 		sortField:    ParseSortField(cfg.SortBy),
@@ -126,6 +129,7 @@ func NewModelWithConfig(startDir string, cfg Config, configPath string, styles S
 		foldersFirst: cfg.FoldersFirst,
 		iconMode:     ParseIconMode(cfg.Icons),
 		previewPane:  cfg.PreviewPane,
+		fs:           NewRouterFS(nil),
 		frecency:     frec,
 		frecencyPath: frecPath,
 		config:       cfg,
@@ -182,15 +186,25 @@ func (m *Model) applyConfig(cfg Config) {
 	m.reloadDir()
 }
 
+func (m Model) activeFS() *RouterFS {
+	if m.fs != nil {
+		return m.fs
+	}
+	return NewRouterFS(nil)
+}
+
 // ResultPath returns the path to emit on stdout when Hummingbird exits:
-// the selected file path (with ":line" suffix for grep line jumps) if a file was
-// chosen, otherwise the current directory.
+// the selected local file path (with ":line" suffix for grep line jumps) if a file was
+// chosen, otherwise the current (or last local) directory.
 func (m Model) ResultPath() string {
-	if m.selectedFile != "" {
+	if m.selectedFile != "" && !IsRemotePath(m.selectedFile) {
 		if m.selectedLine > 0 {
 			return fmt.Sprintf("%s:%d", m.selectedFile, m.selectedLine)
 		}
 		return m.selectedFile
+	}
+	if IsRemotePath(m.currentDir) && m.lastLocalDir != "" {
+		return m.lastLocalDir
 	}
 	return m.currentDir
 }
@@ -298,7 +312,7 @@ func (m *Model) cycleSortField() {
 }
 
 func (m *Model) reloadDir() {
-	entries, err := ReadDirEntries(m.currentDir, m.showHidden)
+	entries, err := m.activeFS().List(m.currentDir, m.showHidden)
 	if err != nil {
 		m.allEntries = nil
 		m.entries = nil
@@ -308,20 +322,30 @@ func (m *Model) reloadDir() {
 		return
 	}
 	m.allEntries = entries
-	m.gitStatus = LoadGitStatus(m.currentDir)
+	if IsRemotePath(m.currentDir) {
+		m.gitStatus = nil
+	} else {
+		m.lastLocalDir = m.currentDir
+		m.gitStatus = LoadGitStatus(m.currentDir)
+	}
 	m.errMsg = ""
 	m.applySort()
 }
 
 func (m *Model) loadDir(dir string) bool {
-	entries, err := ReadDirEntries(dir, m.showHidden)
+	entries, err := m.activeFS().List(dir, m.showHidden)
 	if err != nil {
 		m.errMsg = fmt.Sprintf("Cannot open %s: %v", dir, err)
 		return false
 	}
 	m.currentDir = dir
 	m.allEntries = entries
-	m.gitStatus = LoadGitStatus(dir)
+	if IsRemotePath(dir) {
+		m.gitStatus = nil
+	} else {
+		m.lastLocalDir = dir
+		m.gitStatus = LoadGitStatus(dir)
+	}
 	m.filterQuery = ""
 	m.page = 0
 	m.cursor = 0
@@ -344,7 +368,7 @@ func (m *Model) navigateTo(dir string) {
 	}
 	m.history = append(m.history, dir)
 	m.historyIdx = len(m.history) - 1
-	if m.frecency != nil {
+	if m.frecency != nil && !IsRemotePath(dir) {
 		m.frecency.Record(dir, time.Now())
 		if m.frecencyPath != "" {
 			_ = SaveFrecency(m.frecencyPath, m.frecency)
@@ -401,6 +425,10 @@ func (m *Model) openEntry(idx int) (quit bool) {
 	entry := m.entries[idx]
 	if entry.IsDir {
 		m.navigateTo(entry.Path)
+		return false
+	}
+	if IsRemotePath(entry.Path) {
+		m.statusMsg = fmt.Sprintf("Remote file %q — press Y to copy to a local folder", entry.Name)
 		return false
 	}
 	m.selectedFile = entry.Path
@@ -664,7 +692,7 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m Model) updateHintMode(key string) (tea.Model, tea.Cmd) {
 	switch key {
 	case "e":
-		if parent := ParentDir(m.currentDir); parent != m.currentDir {
+		if parent := m.activeFS().Parent(m.currentDir); parent != m.currentDir {
 			m.navigateTo(parent)
 		}
 		return m, nil
@@ -730,7 +758,7 @@ func (m Model) updateCursorMode(key string) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		}
 	case "h", "left", "backspace", "e":
-		if parent := ParentDir(m.currentDir); parent != m.currentDir {
+		if parent := m.activeFS().Parent(m.currentDir); parent != m.currentDir {
 			m.navigateTo(parent)
 		}
 	case "y", ".":
@@ -945,6 +973,9 @@ func (m Model) renderHeader(frameWidth int) string {
 	} else {
 		pills = append(pills, m.styles.ModePill.Render("HINT"))
 	}
+	if IsRemotePath(m.currentDir) {
+		pills = append(pills, m.styles.PagePill.Render("REMOTE"))
+	}
 	if m.dualPane {
 		pills = append(pills, m.styles.PagePill.Render("DUAL"))
 	}
@@ -985,7 +1016,11 @@ func (m Model) renderLocationCard(frameWidth int) string {
 		textWidth = 8
 	}
 
-	displayPath := truncatePathLeft(shortenHomePath(m.currentDir), textWidth)
+	rawPath := m.currentDir
+	if !IsRemotePath(rawPath) {
+		rawPath = shortenHomePath(rawPath)
+	}
+	displayPath := truncatePathLeft(rawPath, textWidth)
 	styledPath := m.styleBreadcrumb(displayPath)
 
 	return m.styles.LocationBox.Width(boxInnerWidth).Render(styledPath)
