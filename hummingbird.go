@@ -62,9 +62,10 @@ type Model struct {
 	discoverAppsFn      func(path string) ([]AppCandidate, error)
 	openWithAppFn       func(appPath, targetPath string) error
 	revealFn            func(path string) error
-	copyPathFn          func(text string) error
-	copyFileFn          func(path string) error
-	cloudDownloadFn     func(path string) error
+	copyPathFn            func(text string) error
+	copyFileFn            func(path string) error
+	readSystemClipboardFn func() (SystemClipboardContent, error)
+	cloudDownloadFn       func(path string) error
 	cloudEvictFn        func(path string) error
 	mountImageFn        func(path string) (string, error)
 	ejectVolumeFn       func(path string) (bool, error)
@@ -528,6 +529,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case emptyTrashDoneMsg:
 		return m.handleEmptyTrashDone(msg)
 
+	case systemClipboardLoadedMsg:
+		return m.handleSystemClipboardLoaded(msg)
+
 	case tea.KeyMsg:
 		if m.view == viewSettings {
 			return m.updateSettings(msg)
@@ -588,6 +592,8 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+s", "alt+s":
 		m.openSearch(searchSpotlight)
 		return m, nil
+	case "ctrl+v":
+		return m.startSystemClipboardPaste(false)
 	case "tab":
 		if m.mode == modeHint {
 			m.mode = modeCursor
@@ -913,6 +919,9 @@ func (m Model) updateCursorMode(key string) (tea.Model, tea.Cmd) {
 			m.statusMsg = "Cleared clipboard"
 		}
 	case "p":
+		if m.clipboardMode == clipNone || len(m.clipboardPaths) == 0 {
+			return m.startSystemClipboardPaste(true)
+		}
 		m.startPaste()
 	case "z":
 		targets := m.targetEntries()
