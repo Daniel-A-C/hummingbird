@@ -181,6 +181,18 @@ func (m Model) updateSidebar(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.sidebarFocused = false
 		}
 		return m, nil
+	case "e", "E", "backspace", "delete":
+		if m.sidebarCursor >= 0 && m.sidebarCursor < len(m.sidebarPlaces) {
+			pl := m.sidebarPlaces[m.sidebarCursor]
+			if pl.Section == "Volumes" {
+				return m.startEjectVolume(pl.Path)
+			}
+			if _, ok := VolumeRootForPath(pl.Path); ok {
+				return m.startEjectVolume(pl.Path)
+			}
+			m.statusMsg = fmt.Sprintf("%q is not an ejectable volume", pl.Label)
+		}
+		return m, nil
 	}
 
 	if len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
@@ -251,7 +263,16 @@ func (m Model) renderSidebarPane(width, height int) string {
 		if isFocusedSel {
 			lead = m.styles.CursorMarker.Render("▸")
 		}
-		label := truncateToWidth(pl.Label, innerW-4)
+		labelMax := innerW - 4
+		suffix := ""
+		if pl.Section == "Volumes" {
+			labelMax = innerW - 6
+			suffix = " " + m.styles.Muted.Render("⏏")
+		}
+		if labelMax < 4 {
+			labelMax = 4
+		}
+		label := truncateToWidth(pl.Label, labelMax)
 		var styledLabel string
 		switch {
 		case isCurrent:
@@ -259,7 +280,7 @@ func (m Model) renderSidebarPane(width, height int) string {
 		default:
 			styledLabel = m.styles.File.Render(label)
 		}
-		row := lead + num + styledLabel
+		row := lead + num + styledLabel + suffix
 		if isFocusedSel {
 			row = m.styles.CursorRow.Width(innerW).Render(row)
 		}

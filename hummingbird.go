@@ -66,6 +66,8 @@ type Model struct {
 	copyFileFn          func(path string) error
 	cloudDownloadFn     func(path string) error
 	cloudEvictFn        func(path string) error
+	mountImageFn        func(path string) (string, error)
+	ejectVolumeFn       func(path string) (bool, error)
 	resolveAgentBinFn   func(configured string) string
 	execAgentFn         func(spec AgentLaunchSpec) tea.Cmd
 	streamAgentFn       func(ctx context.Context, runID int, spec AgentLaunchSpec) <-chan tea.Msg
@@ -510,6 +512,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case openWithLoadedMsg:
 		return m.handleOpenWithLoaded(msg)
 
+	case volumeOpDoneMsg:
+		return m.handleVolumeOpDone(msg)
+
 	case tea.KeyMsg:
 		if m.view == viewSettings {
 			return m.updateSettings(msg)
@@ -706,6 +711,31 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.statusMsg = fmt.Sprintf("Copied %q to macOS pasteboard", entry.Name)
 			}
 		}
+		return m, nil
+	case "M":
+		if entry, ok := m.activePreviewEntry(); ok {
+			if IsDiskImage(entry.Path) {
+				return m.startMountDiskImage(entry.Path)
+			}
+			if _, isVol := VolumeRootForPath(entry.Path); isVol {
+				return m.startEjectVolume(entry.Path)
+			}
+		}
+		if _, isVol := VolumeRootForPath(m.currentDir); isVol {
+			return m.startEjectVolume(m.currentDir)
+		}
+		m.statusMsg = "Select a .dmg/.iso to mount or a /Volumes drive to eject"
+		return m, nil
+	case "U":
+		if entry, ok := m.activePreviewEntry(); ok {
+			if _, isVol := VolumeRootForPath(entry.Path); isVol {
+				return m.startEjectVolume(entry.Path)
+			}
+		}
+		if _, isVol := VolumeRootForPath(m.currentDir); isVol {
+			return m.startEjectVolume(m.currentDir)
+		}
+		m.statusMsg = "No ejectable volume selected"
 		return m, nil
 	case "~":
 		m.goHome()
@@ -1296,6 +1326,13 @@ func (m Model) renderFooter(frameWidth int) string {
 			m.styles.FooterKey.Render("^N)") + " New",
 			m.styles.FooterKey.Render("^K)") + " Stop",
 			m.styles.FooterKey.Render("^O)") + " Full agy",
+		}
+	} else if m.sidebarFocused {
+		parts = []string{
+			m.styles.FooterKey.Render("Enter)") + " Open",
+			m.styles.FooterKey.Render("E)") + " Eject volume",
+			m.styles.FooterKey.Render("1-9)") + " Jump",
+			m.styles.FooterKey.Render("Esc)") + " Back",
 		}
 	} else if m.mode == modeCursor {
 		parts = []string{
