@@ -110,6 +110,8 @@ func (m Model) updateInspector(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "w":
 		m.triggerQuickLook(m.inspector.entry.Path)
 		return m, nil
+	case "A", "ctrl+o":
+		return m, m.openOpenWithPicker([]Entry{m.inspector.entry})
 	}
 	return m, nil
 }

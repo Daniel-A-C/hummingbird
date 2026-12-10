@@ -20,6 +20,7 @@ const (
 	viewSettings
 	viewSearch
 	viewInspector
+	viewOpenWith
 )
 
 type inputMode int
@@ -53,8 +54,11 @@ type Model struct {
 	dualPane            bool
 	gitStatus           map[string]string
 	inspector           inspectorState
+	openWith            openWithState
 	quickLookFn         func(path string) error
 	openFn              func(path string) error
+	discoverAppsFn      func(path string) ([]AppCandidate, error)
+	openWithAppFn       func(appPath, targetPath string) error
 	revealFn            func(path string) error
 	copyPathFn          func(text string) error
 	copyFileFn          func(path string) error
@@ -486,6 +490,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case dirSizeMsg:
 		return m.handleDirSizeMsg(msg)
 
+	case openWithLoadedMsg:
+		return m.handleOpenWithLoaded(msg)
+
 	case tea.KeyMsg:
 		if m.view == viewSettings {
 			return m.updateSettings(msg)
@@ -495,6 +502,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.view == viewInspector {
 			return m.updateInspector(msg)
+		}
+		if m.view == viewOpenWith {
+			return m.updateOpenWith(msg)
 		}
 		if m.promptKind != promptNone {
 			return m.updatePrompt(msg)
@@ -620,6 +630,14 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+	case "A", "ctrl+o":
+		targets := m.targetEntries()
+		if len(targets) == 0 {
+			if entry, ok := m.activePreviewEntry(); ok {
+				targets = []Entry{entry}
+			}
+		}
+		return m, m.openOpenWithPicker(targets)
 	case "E":
 		target := m.currentDir
 		if entry, ok := m.activePreviewEntry(); ok {
@@ -871,6 +889,8 @@ func (m Model) View() string {
 		frame = m.renderSearchView()
 	case viewInspector:
 		frame = m.renderInspectorView()
+	case viewOpenWith:
+		frame = m.renderOpenWithView()
 	default:
 		frame = m.renderBrowseView()
 	}
