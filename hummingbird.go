@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -55,6 +56,7 @@ type Model struct {
 	gitStatus           map[string]string
 	inspector           inspectorState
 	openWith            openWithState
+	agentPane           agentPaneState
 	quickLookFn         func(path string) error
 	openFn              func(path string) error
 	discoverAppsFn      func(path string) ([]AppCandidate, error)
@@ -66,6 +68,7 @@ type Model struct {
 	cloudEvictFn        func(path string) error
 	resolveAgentBinFn   func(configured string) string
 	execAgentFn         func(spec AgentLaunchSpec) tea.Cmd
+	streamAgentFn       func(ctx context.Context, runID int, spec AgentLaunchSpec) <-chan tea.Msg
 	fs                  *RouterFS
 	lastLocalDir        string
 	config              Config
@@ -216,7 +219,7 @@ func (m Model) ResultPath() string {
 }
 
 func (m Model) frameWidth() int {
-	if (m.previewPane || m.showSidebar || m.dualPane) && m.view == viewBrowse {
+	if (m.previewPane || m.showSidebar || m.dualPane || m.agentPane.open) && m.view == viewBrowse {
 		return responsiveFrameWidth(m.width, 128, minFrameWidth)
 	}
 	return responsiveFrameWidth(m.width, defaultFrameWidth, minFrameWidth)
@@ -489,6 +492,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case agentDoneMsg:
 		return m.handleAgentDone(msg)
 
+	case agentStreamEventMsg:
+		return m.handleAgentStreamEvent(msg)
+
+	case agentStreamDoneMsg:
+		return m.handleAgentStreamDone(msg)
+
+	case agentSpinnerTickMsg:
+		return m.handleAgentSpinnerTick(msg)
+
 	case spotlightResultsMsg:
 		return m.handleSpotlightResults(msg)
 
@@ -514,6 +526,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.promptKind != promptNone {
 			return m.updatePrompt(msg)
 		}
+		if m.agentPane.open && m.agentPane.focused {
+			return m.updateAgentPane(msg)
+		}
 		if m.sidebarFocused {
 			return m.updateSidebar(msg)
 		}
@@ -529,6 +544,7 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Shared keys across both Hint Mode and Cursor Mode
 	switch key {
 	case "ctrl+c", "q":
+		m.cancelAgentRun()
 		return m, tea.Quit
 	case "esc":
 		if m.filterQuery != "" {
@@ -536,6 +552,11 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.applyFilter()
 			return m, nil
 		}
+		if m.agentPane.open {
+			m.closeAgentPane()
+			return m, nil
+		}
+		m.cancelAgentRun()
 		return m, tea.Quit
 	case "ctrl+f":
 		m.openPrompt(promptFilter, m.filterQuery, len([]rune(m.filterQuery)), Entry{})
@@ -699,7 +720,7 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.goForward()
 		return m, nil
 	case "@":
-		m.openPrompt(promptAgent, "", 0, Entry{})
+		m.openAndFocusAgentPane()
 		return m, nil
 	case "?":
 		m.view = viewSettings
@@ -925,6 +946,8 @@ func (m Model) renderBrowseView() string {
 
 	var mainContent string
 	switch {
+	case m.agentPane.open:
+		mainContent = m.renderAgentSplitBody(contentW)
 	case m.dualPane && len(m.tabs) >= 2:
 		mainContent = m.renderDualPaneBody(contentW)
 	case m.previewPane:
@@ -1012,6 +1035,11 @@ func (m Model) renderHeader(frameWidth int) string {
 	}
 	if m.previewPane {
 		pills = append(pills, m.styles.PagePill.Render("PREVIEW"))
+	}
+	if m.agentPane.running {
+		pills = append(pills, m.styles.ActivePill.Render("AGENT ●"))
+	} else if m.agentPane.open {
+		pills = append(pills, m.styles.PagePill.Render("AGENT"))
 	}
 	if m.filterQuery != "" {
 		pills = append(pills, m.styles.ActivePill.Render("FILTER: "+truncateToWidth(m.filterQuery, 12)))
@@ -1259,6 +1287,15 @@ func (m Model) renderFooter(frameWidth int) string {
 				m.styles.FooterKey.Render("←/→)") + " Cursor",
 				m.styles.FooterKey.Render("Esc)") + " Cancel",
 			}
+		}
+	} else if m.agentPane.open && m.agentPane.focused {
+		parts = []string{
+			m.styles.FooterKey.Render("Enter)") + " Send",
+			m.styles.FooterKey.Render("Esc/Tab)") + " Files",
+			m.styles.FooterKey.Render("↑/↓)") + " Scroll",
+			m.styles.FooterKey.Render("^N)") + " New",
+			m.styles.FooterKey.Render("^K)") + " Stop",
+			m.styles.FooterKey.Render("^O)") + " Full agy",
 		}
 	} else if m.mode == modeCursor {
 		parts = []string{

@@ -577,7 +577,7 @@ func (m Model) submitTextPrompt() (tea.Model, tea.Cmd) {
 		m.selectEntryByPath(archivePath)
 		m.statusMsg = fmt.Sprintf("Created archive %q", name)
 	case promptAgent:
-		return m.launchAgent(input)
+		return m.launchInteractiveAgent(input, m.agentPane.conversationID)
 	}
 	return m, nil
 }
