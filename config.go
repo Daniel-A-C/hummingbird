@@ -19,6 +19,10 @@ type Config struct {
 	SortDesc     bool     `toml:"sort_desc"`
 	Icons        string   `toml:"icons"`
 	Editor       string   `toml:"editor,omitempty"`
+	AgentBin     string   `toml:"agent_bin,omitempty"`
+	AgentModel   string   `toml:"agent_model,omitempty"`
+	AgentMode    string   `toml:"agent_mode,omitempty"`
+	AgentEffort  string   `toml:"agent_effort,omitempty"`
 	PreviewPane  bool     `toml:"preview_pane"`
 	Bookmarks    []string `toml:"bookmarks,omitempty"`
 }

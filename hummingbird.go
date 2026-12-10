@@ -64,6 +64,8 @@ type Model struct {
 	copyFileFn          func(path string) error
 	cloudDownloadFn     func(path string) error
 	cloudEvictFn        func(path string) error
+	resolveAgentBinFn   func(configured string) string
+	execAgentFn         func(spec AgentLaunchSpec) tea.Cmd
 	fs                  *RouterFS
 	lastLocalDir        string
 	config              Config
@@ -484,6 +486,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case bulkRenameDoneMsg:
 		return m.handleBulkRenameDone(msg)
 
+	case agentDoneMsg:
+		return m.handleAgentDone(msg)
+
 	case spotlightResultsMsg:
 		return m.handleSpotlightResults(msg)
 
@@ -692,6 +697,9 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case ">", "alt+right":
 		m.goForward()
+		return m, nil
+	case "@":
+		m.openPrompt(promptAgent, "", 0, Entry{})
 		return m, nil
 	case "?":
 		m.view = viewSettings
@@ -1238,6 +1246,13 @@ func (m Model) renderFooter(frameWidth int) string {
 				m.styles.FooterKey.Render("r)") + " Rename",
 				m.styles.FooterKey.Render("Esc)") + " Abort",
 			}
+		} else if m.promptKind == promptAgent {
+			parts = []string{
+				m.styles.FooterKey.Render("Enter)") + " Launch agy",
+				m.styles.FooterKey.Render("Empty Enter)") + " Interactive",
+				m.styles.FooterKey.Render("←/→)") + " Cursor",
+				m.styles.FooterKey.Render("Esc)") + " Cancel",
+			}
 		} else {
 			parts = []string{
 				m.styles.FooterKey.Render("Enter)") + " Confirm",
@@ -1251,8 +1266,8 @@ func (m Model) renderFooter(frameWidth int) string {
 			m.styles.FooterKey.Render("Space)") + " Mark",
 			m.styles.FooterKey.Render("Y/x/p)") + " Copy/Cut/Paste",
 			m.styles.FooterKey.Render("n/c/d)") + " New/Ren/Trash",
-			m.styles.FooterKey.Render("z/Z)") + " Zip",
 			m.styles.FooterKey.Render("u)") + " Undo",
+			m.styles.FooterKey.Render("@)") + " Agent",
 		}
 		if m.totalPages() > 1 {
 			parts = append(parts, m.styles.FooterKey.Render("[/])")+" Page")
@@ -1269,7 +1284,7 @@ func (m Model) renderFooter(frameWidth int) string {
 			m.styles.FooterKey.Render("e)")+" Parent",
 			m.styles.FooterKey.Render("^F/)")+" Filter",
 			m.styles.FooterKey.Render("^P/^G)")+" Find/Grep",
-			m.styles.FooterKey.Render("o/r)")+" Sort",
+			m.styles.FooterKey.Render("@)")+" Agent",
 			m.styles.FooterKey.Render("?)")+" Settings",
 			m.styles.FooterKey.Render("q)")+" Quit",
 		)

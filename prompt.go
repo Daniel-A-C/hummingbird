@@ -21,6 +21,7 @@ const (
 	promptCompress
 	promptConflict
 	promptFilter
+	promptAgent
 )
 
 type clipboardMode int
@@ -575,6 +576,8 @@ func (m Model) submitTextPrompt() (tea.Model, tea.Cmd) {
 		m.reloadDir()
 		m.selectEntryByPath(archivePath)
 		m.statusMsg = fmt.Sprintf("Created archive %q", name)
+	case promptAgent:
+		return m.launchAgent(input)
 	}
 	return m, nil
 }
@@ -699,7 +702,7 @@ func (m Model) renderPromptLine(frameWidth int) string {
 			m.styles.FooterKey.Render("Esc)") + " Abort"
 		return m.styles.Error.Render(label) + m.styles.Footer.Render(opts)
 
-	case promptNewFile, promptNewDir, promptRename, promptCompress, promptFilter:
+	case promptNewFile, promptNewDir, promptRename, promptCompress, promptFilter, promptAgent:
 		var prefix string
 		switch m.promptKind {
 		case promptNewFile:
@@ -712,10 +715,26 @@ func (m Model) renderPromptLine(frameWidth int) string {
 			prefix = "Archive (.zip/.tar.gz): "
 		case promptFilter:
 			prefix = "Filter: "
+		case promptAgent:
+			if len(m.marked) > 0 {
+				prefix = fmt.Sprintf("Agent (%d marked): ", len(m.marked))
+			} else if m.mode == modeCursor && m.cursor >= 0 && m.cursor < len(m.entries) {
+				prefix = fmt.Sprintf("Agent (%s): ", truncateToWidth(m.entries[m.cursor].Name, 18))
+			} else {
+				prefix = "Agent: "
+			}
 		}
 		before := string(m.promptText[:m.promptPos])
 		after := string(m.promptText[m.promptPos:])
 		cursor := m.styles.CursorMarker.Render("▏")
+		if m.promptKind == promptAgent && len(m.promptText) == 0 {
+			placeholder := "ask Antigravity (or Enter for interactive session)"
+			avail := frameWidth - len(prefix) - 2
+			if avail > 8 {
+				placeholder = truncateToWidth(placeholder, avail)
+				return m.styles.KeyBadge.Render(prefix) + cursor + m.styles.Muted.Render(placeholder)
+			}
+		}
 		return m.styles.KeyBadge.Render(prefix) + m.styles.File.Render(before) + cursor + m.styles.File.Render(after)
 	}
 	return ""
