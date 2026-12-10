@@ -10,14 +10,14 @@ Requires [Go](https://go.dev) (`brew install go` on macOS).
 ```sh
 git clone https://github.com/Daniel-A-C/hummingbird.git
 cd hummingbird
-./install.sh
+make install
 source ~/.zshrc     # or ~/.bashrc
 ```
 
-`install.sh` will:
+`make install` will:
 
 1. Build the `hummingbird` binary.
-2. Install it to `~/.local/bin` (override with `PREFIX=/usr/local ./install.sh`).
+2. Install it to `~/.local/bin` (override with `PREFIX=/usr/local make install`).
 3. Add `~/.local/bin` to your `PATH` in your shell rc file.
 4. Source `hummingbird.sh` from your shell rc file so the `hummingbird` shell
    function and the `h` alias are available.

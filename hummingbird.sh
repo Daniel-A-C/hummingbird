@@ -18,7 +18,7 @@ hummingbird() {
     local hb_bin
     hb_bin="$(command -v hummingbird 2>/dev/null)"
     if [ -z "$hb_bin" ]; then
-        echo "hummingbird: binary not found on \$PATH. Run install.sh again." >&2
+        echo "hummingbird: binary not found on \$PATH. Run 'make install' again." >&2
         return 127
     fi
 
