@@ -102,6 +102,11 @@ type Model struct {
 	spotlightFn         func(query, scopeDir string) ([]SearchResult, error)
 	statusMsg           string
 	trashFn             func(string) (string, error)
+	trashDir            string
+	trashStore          *TrashStore
+	trashStorePath      string
+	emptyTrashFn        func(trashDir string) (int, error)
+	restoreTrashFn      func(trashPath, targetPath string) (string, error)
 	history             []string
 	historyIdx          int
 	prevDir             string
@@ -125,31 +130,36 @@ func NewModel(startDir string, styles Styles) Model {
 // NewModelWithConfig initializes a Model hydrated from cfg and wired to persist to configPath.
 func NewModelWithConfig(startDir string, cfg Config, configPath string, styles Styles) Model {
 	frecPath := ""
+	trashStorePath := ""
 	if configPath != "" {
 		frecPath = filepath.Join(filepath.Dir(configPath), "frecency.json")
+		trashStorePath = filepath.Join(filepath.Dir(configPath), "trash_history.json")
 	}
 	frec := LoadFrecency(frecPath)
+	trashStore := LoadTrashStore(trashStorePath)
 
 	m := Model{
-		currentDir:   startDir,
-		lastLocalDir: startDir,
-		showHidden:   cfg.ShowHidden,
-		showHints:    cfg.ShowHints,
-		sortField:    ParseSortField(cfg.SortBy),
-		sortDesc:     cfg.SortDesc,
-		foldersFirst: cfg.FoldersFirst,
-		iconMode:     ParseIconMode(cfg.Icons),
-		previewPane:  cfg.PreviewPane,
-		fs:           NewRouterFS(nil),
-		frecency:     frec,
-		frecencyPath: frecPath,
-		config:       cfg,
-		configPath:   configPath,
-		history:      []string{startDir},
-		historyIdx:   0,
-		view:         viewBrowse,
-		mode:         modeHint,
-		styles:       styles,
+		currentDir:     startDir,
+		lastLocalDir:   startDir,
+		showHidden:     cfg.ShowHidden,
+		showHints:      cfg.ShowHints,
+		sortField:      ParseSortField(cfg.SortBy),
+		sortDesc:       cfg.SortDesc,
+		foldersFirst:   cfg.FoldersFirst,
+		iconMode:       ParseIconMode(cfg.Icons),
+		previewPane:    cfg.PreviewPane,
+		fs:             NewRouterFS(nil),
+		frecency:       frec,
+		frecencyPath:   frecPath,
+		trashStore:     trashStore,
+		trashStorePath: trashStorePath,
+		config:         cfg,
+		configPath:     configPath,
+		history:        []string{startDir},
+		historyIdx:     0,
+		view:           viewBrowse,
+		mode:           modeHint,
+		styles:         styles,
 	}
 	m.reloadDir()
 	m.syncActiveTab()
@@ -515,6 +525,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case volumeOpDoneMsg:
 		return m.handleVolumeOpDone(msg)
 
+	case emptyTrashDoneMsg:
+		return m.handleEmptyTrashDone(msg)
+
 	case tea.KeyMsg:
 		if m.view == viewSettings {
 			return m.updateSettings(msg)
@@ -737,6 +750,29 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.statusMsg = "No ejectable volume selected"
 		return m, nil
+	case "T":
+		if m.isInTrash() {
+			m.openEmptyTrashPrompt()
+			return m, nil
+		}
+		td := m.activeTrashDir()
+		if td == "" {
+			m.errMsg = "Trash directory is unavailable"
+			return m, nil
+		}
+		m.navigateTo(td)
+		return m, nil
+	case "R":
+		if m.isInTrash() {
+			targets := m.targetEntries()
+			if len(targets) == 0 {
+				if entry, ok := m.activePreviewEntry(); ok {
+					targets = []Entry{entry}
+				}
+			}
+			m.putBackTargets(targets)
+		}
+		return m, nil
 	case "~":
 		m.goHome()
 		return m, nil
@@ -855,7 +891,11 @@ func (m Model) updateCursorMode(key string) (tea.Model, tea.Cmd) {
 	case "d", "delete":
 		targets := m.targetEntries()
 		if len(targets) > 0 {
-			m.openPrompt(promptConfirmTrash, "", 0, targets[0])
+			if m.isInTrash() {
+				m.openPrompt(promptConfirmDeletePermanent, "", 0, targets[0])
+			} else {
+				m.openPrompt(promptConfirmTrash, "", 0, targets[0])
+			}
 			m.promptTargets = targets
 		}
 	case " ":
@@ -1056,6 +1096,9 @@ func (m Model) renderHeader(frameWidth int) string {
 	}
 	if IsRemotePath(m.currentDir) {
 		pills = append(pills, m.styles.PagePill.Render("REMOTE"))
+	}
+	if m.isInTrash() {
+		pills = append(pills, m.styles.WarnPill.Render("TRASH"))
 	}
 	if m.dualPane {
 		pills = append(pills, m.styles.PagePill.Render("DUAL"))
@@ -1286,6 +1329,16 @@ func (m Model) renderStatusLine(frameWidth int) string {
 		}
 		return prefix + m.styles.Muted.Render(truncateToWidth(summary, avail))
 	}
+	if m.isInTrash() && m.mode == modeCursor && m.cursor >= 0 && m.cursor < len(m.entries) {
+		if rec, ok := m.trashStore.Lookup(m.entries[m.cursor].Path); ok {
+			prefix := m.styles.PagePill.Render("ORIGIN") + " "
+			avail := frameWidth - lipgloss.Width(prefix)
+			if avail < 8 {
+				avail = 8
+			}
+			return prefix + m.styles.Muted.Render(truncatePathLeft(shortenHomePath(rec.OriginalPath), avail))
+		}
+	}
 	return ""
 }
 
@@ -1295,6 +1348,16 @@ func (m Model) renderFooter(frameWidth int) string {
 		if m.promptKind == promptConfirmTrash {
 			parts = []string{
 				m.styles.FooterKey.Render("y/Enter)") + " Move to Trash",
+				m.styles.FooterKey.Render("n/Esc)") + " Cancel",
+			}
+		} else if m.promptKind == promptConfirmEmptyTrash {
+			parts = []string{
+				m.styles.FooterKey.Render("y)") + " Empty Trash",
+				m.styles.FooterKey.Render("n/Esc)") + " Cancel",
+			}
+		} else if m.promptKind == promptConfirmDeletePermanent {
+			parts = []string{
+				m.styles.FooterKey.Render("y)") + " Delete permanently",
 				m.styles.FooterKey.Render("n/Esc)") + " Cancel",
 			}
 		} else if m.promptKind == promptConflict {
@@ -1308,6 +1371,12 @@ func (m Model) renderFooter(frameWidth int) string {
 			parts = []string{
 				m.styles.FooterKey.Render("Enter)") + " Launch agy",
 				m.styles.FooterKey.Render("Empty Enter)") + " Interactive",
+				m.styles.FooterKey.Render("←/→)") + " Cursor",
+				m.styles.FooterKey.Render("Esc)") + " Cancel",
+			}
+		} else if m.promptKind == promptRestoreDest {
+			parts = []string{
+				m.styles.FooterKey.Render("Enter)") + " Restore",
 				m.styles.FooterKey.Render("←/→)") + " Cursor",
 				m.styles.FooterKey.Render("Esc)") + " Cancel",
 			}
@@ -1328,12 +1397,28 @@ func (m Model) renderFooter(frameWidth int) string {
 			m.styles.FooterKey.Render("^O)") + " Full agy",
 		}
 	} else if m.sidebarFocused {
+		actionHint := m.styles.FooterKey.Render("E)") + " Eject volume"
+		if m.sidebarCursor >= 0 && m.sidebarCursor < len(m.sidebarPlaces) && m.isTrashPlace(m.sidebarPlaces[m.sidebarCursor]) {
+			actionHint = m.styles.FooterKey.Render("E)") + " Empty Trash"
+		}
 		parts = []string{
 			m.styles.FooterKey.Render("Enter)") + " Open",
-			m.styles.FooterKey.Render("E)") + " Eject volume",
+			actionHint,
 			m.styles.FooterKey.Render("1-9)") + " Jump",
 			m.styles.FooterKey.Render("Esc)") + " Back",
 		}
+	} else if m.isInTrash() && m.mode == modeCursor {
+		parts = []string{
+			m.styles.FooterKey.Render("Tab)") + " Hints",
+			m.styles.FooterKey.Render("Space)") + " Mark",
+			m.styles.FooterKey.Render("R)") + " Put Back",
+			m.styles.FooterKey.Render("d)") + " Delete",
+			m.styles.FooterKey.Render("T)") + " Empty Trash",
+		}
+		if m.totalPages() > 1 {
+			parts = append(parts, m.styles.FooterKey.Render("[/])")+" Page")
+		}
+		parts = append(parts, m.styles.FooterKey.Render("q)")+" Quit")
 	} else if m.mode == modeCursor {
 		parts = []string{
 			m.styles.FooterKey.Render("Tab)") + " Hints",
@@ -1347,6 +1432,14 @@ func (m Model) renderFooter(frameWidth int) string {
 			parts = append(parts, m.styles.FooterKey.Render("[/])")+" Page")
 		}
 		parts = append(parts, m.styles.FooterKey.Render("q)")+" Quit")
+	} else if m.isInTrash() {
+		parts = []string{
+			m.styles.FooterKey.Render("Tab)") + " Cursor",
+			m.styles.FooterKey.Render("R)") + " Put Back",
+			m.styles.FooterKey.Render("T)") + " Empty Trash",
+			m.styles.FooterKey.Render("e)") + " Parent",
+			m.styles.FooterKey.Render("q)") + " Quit",
+		}
 	} else {
 		parts = []string{
 			m.styles.FooterKey.Render("Tab)") + " Cursor",

@@ -143,7 +143,7 @@ func (m *Model) toggleBookmarkCurrentDir() {
 }
 
 func (m *Model) refreshSidebarPlaces() {
-	places := BuildSidebarPlaces(m.config.Bookmarks, m.frecency)
+	places := BuildSidebarPlacesWithTrash(m.config.Bookmarks, m.frecency, m.activeTrashDir())
 	if m.fs != nil && m.fs.Remote != nil {
 		places = append(places, DiscoverRclonePlaces(m.fs.Remote)...)
 	}
@@ -184,6 +184,10 @@ func (m Model) updateSidebar(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "e", "E", "backspace", "delete":
 		if m.sidebarCursor >= 0 && m.sidebarCursor < len(m.sidebarPlaces) {
 			pl := m.sidebarPlaces[m.sidebarCursor]
+			if m.isTrashPlace(pl) {
+				m.openEmptyTrashPrompt()
+				return m, nil
+			}
 			if pl.Section == "Volumes" {
 				return m.startEjectVolume(pl.Path)
 			}
@@ -268,6 +272,12 @@ func (m Model) renderSidebarPane(width, height int) string {
 		if pl.Section == "Volumes" {
 			labelMax = innerW - 6
 			suffix = " " + m.styles.Muted.Render("⏏")
+		} else if m.isTrashPlace(pl) {
+			if count := TrashItemCount(pl.Path); count > 0 {
+				badge := fmt.Sprintf("(%d)", count)
+				labelMax = innerW - 5 - len(badge)
+				suffix = " " + m.styles.Muted.Render(badge)
+			}
 		}
 		if labelMax < 4 {
 			labelMax = 4

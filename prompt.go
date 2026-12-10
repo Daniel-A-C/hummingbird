@@ -18,6 +18,9 @@ const (
 	promptNewDir
 	promptRename
 	promptConfirmTrash
+	promptConfirmEmptyTrash
+	promptConfirmDeletePermanent
+	promptRestoreDest
 	promptCompress
 	promptConflict
 	promptFilter
@@ -93,7 +96,11 @@ func (m *Model) performUndo() {
 		m.errMsg = fmt.Sprintf("Undo failed: %v", err)
 		return
 	}
+	for _, p := range last.pairs {
+		m.removeTrashRecord(p.OldPath)
+	}
 	m.reloadDir()
+	m.refreshSidebarPlaces()
 	m.statusMsg = "Undid " + last.description
 }
 
@@ -350,6 +357,7 @@ func (m Model) updatePrompt(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				delete(m.marked, t.Path)
 				trashedCount++
 				if trashedPath != "" {
+					m.recordTrashedItem(trashedPath, t.Path)
 					undoPairs = append(undoPairs, BulkRenameOp{
 						OldPath: trashedPath,
 						NewPath: t.Path,
@@ -364,11 +372,63 @@ func (m Model) updatePrompt(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.pushUndo(undoAction{description: desc, pairs: undoPairs})
 			}
 			m.reloadDir()
+			m.refreshSidebarPlaces()
 			if m.errMsg == "" {
 				if trashedCount == 1 {
 					m.statusMsg = fmt.Sprintf("Moved %q to Trash", targets[0].Name)
 				} else {
 					m.statusMsg = fmt.Sprintf("Moved %d items to Trash", trashedCount)
+				}
+			}
+			return m, nil
+		case "n", "N", "esc", "q":
+			m.closePrompt()
+			return m, nil
+		}
+		return m, nil
+	}
+
+	if m.promptKind == promptConfirmEmptyTrash {
+		switch msg.String() {
+		case "ctrl+c":
+			return m, tea.Quit
+		case "y", "Y":
+			m.closePrompt()
+			return m.startEmptyTrash()
+		case "n", "N", "esc", "q":
+			m.closePrompt()
+			return m, nil
+		}
+		return m, nil
+	}
+
+	if m.promptKind == promptConfirmDeletePermanent {
+		switch msg.String() {
+		case "ctrl+c":
+			return m, tea.Quit
+		case "y", "Y":
+			targets := m.promptTargets
+			if len(targets) == 0 && m.promptTarget.Path != "" {
+				targets = []Entry{m.promptTarget}
+			}
+			m.closePrompt()
+			deletedCount := 0
+			for _, t := range targets {
+				if err := os.RemoveAll(t.Path); err != nil {
+					m.errMsg = fmt.Sprintf("Delete failed for %q: %v", t.Name, err)
+					break
+				}
+				delete(m.marked, t.Path)
+				m.removeTrashRecord(t.Path)
+				deletedCount++
+			}
+			m.reloadDir()
+			m.refreshSidebarPlaces()
+			if m.errMsg == "" {
+				if deletedCount == 1 {
+					m.statusMsg = fmt.Sprintf("Permanently deleted %q", targets[0].Name)
+				} else {
+					m.statusMsg = fmt.Sprintf("Permanently deleted %d items", deletedCount)
 				}
 			}
 			return m, nil
@@ -576,6 +636,8 @@ func (m Model) submitTextPrompt() (tea.Model, tea.Cmd) {
 		m.reloadDir()
 		m.selectEntryByPath(archivePath)
 		m.statusMsg = fmt.Sprintf("Created archive %q", name)
+	case promptRestoreDest:
+		m.restoreToCustomDir(target, input)
 	case promptAgent:
 		return m.launchInteractiveAgent(input, m.agentPane.conversationID)
 	}
@@ -693,6 +755,21 @@ func (m Model) renderPromptLine(frameWidth int) string {
 		hint := m.styles.FooterKey.Render("y)") + " Confirm  •  " + m.styles.FooterKey.Render("n/Esc)") + " Cancel"
 		return m.styles.Error.Render(label) + m.styles.Footer.Render(hint)
 
+	case promptConfirmEmptyTrash:
+		label := fmt.Sprintf("Permanently empty Trash (%s item(s))?  ", m.promptTarget.Name)
+		hint := m.styles.FooterKey.Render("y)") + " Empty Trash  •  " + m.styles.FooterKey.Render("n/Esc)") + " Cancel"
+		return m.styles.Error.Render(label) + m.styles.Footer.Render(hint)
+
+	case promptConfirmDeletePermanent:
+		var label string
+		if len(m.promptTargets) > 1 {
+			label = fmt.Sprintf("Permanently delete %d marked items from Trash?  ", len(m.promptTargets))
+		} else {
+			label = fmt.Sprintf("Permanently delete %q from Trash?  ", m.promptTarget.Name)
+		}
+		hint := m.styles.FooterKey.Render("y)") + " Delete  •  " + m.styles.FooterKey.Render("n/Esc)") + " Cancel"
+		return m.styles.Error.Render(label) + m.styles.Footer.Render(hint)
+
 	case promptConflict:
 		name := filepath.Base(m.paste.conflictDst)
 		label := fmt.Sprintf("Conflict: %q exists  ", name)
@@ -702,7 +779,7 @@ func (m Model) renderPromptLine(frameWidth int) string {
 			m.styles.FooterKey.Render("Esc)") + " Abort"
 		return m.styles.Error.Render(label) + m.styles.Footer.Render(opts)
 
-	case promptNewFile, promptNewDir, promptRename, promptCompress, promptFilter, promptAgent:
+	case promptNewFile, promptNewDir, promptRename, promptRestoreDest, promptCompress, promptFilter, promptAgent:
 		var prefix string
 		switch m.promptKind {
 		case promptNewFile:
@@ -711,6 +788,8 @@ func (m Model) renderPromptLine(frameWidth int) string {
 			prefix = "New folder: "
 		case promptRename:
 			prefix = "Rename: "
+		case promptRestoreDest:
+			prefix = fmt.Sprintf("Restore %q to: ", truncateToWidth(m.promptTarget.Name, 20))
 		case promptCompress:
 			prefix = "Archive (.zip/.tar.gz): "
 		case promptFilter:

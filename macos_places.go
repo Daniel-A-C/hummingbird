@@ -142,9 +142,14 @@ func expandHomePath(p string) string {
 	return p
 }
 
-// BuildSidebarPlaces assembles standard macOS Favorites, custom bookmarks,
+// BuildSidebarPlaces assembles standard macOS Favorites (including Trash), custom bookmarks,
 // frecency-ranked recents, and mounted /Volumes.
 func BuildSidebarPlaces(bookmarks []string, frecency *FrecencyStore) []Place {
+	return BuildSidebarPlacesWithTrash(bookmarks, frecency, TrashDir())
+}
+
+// BuildSidebarPlacesWithTrash is like BuildSidebarPlaces with an explicit Trash directory path.
+func BuildSidebarPlacesWithTrash(bookmarks []string, frecency *FrecencyStore, trashDir string) []Place {
 	var places []Place
 	seen := make(map[string]bool)
 
@@ -166,6 +171,9 @@ func BuildSidebarPlaces(bookmarks []string, frecency *FrecencyStore) []Place {
 		addIfExists("Downloads", filepath.Join(home, "Downloads"), "Favorites")
 	}
 	addIfExists("Applications", "/Applications", "Favorites")
+	if trashDir != "" {
+		addIfExists("Trash", trashDir, "Favorites")
+	}
 
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		for _, cp := range DiscoverLocalCloudPlaces(home) {
