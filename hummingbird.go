@@ -23,6 +23,7 @@ const (
 	viewInspector
 	viewOpenWith
 	viewDiskUsage
+	viewPalette
 )
 
 type inputMode int
@@ -60,6 +61,7 @@ type Model struct {
 	agentPane             agentPaneState
 	previewThumb          previewThumbState
 	diskUsage             diskUsageState
+	palette               paletteState
 	volFreeBytes          uint64
 	volTotalBytes         uint64
 	volFreeSpaceFn        func(dir string) (uint64, uint64, error)
@@ -622,6 +624,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.view == viewDiskUsage {
 			return withPreviewThumb(m.updateDiskUsage(msg))
 		}
+		if m.view == viewPalette {
+			return withPreviewThumb(m.updatePalette(msg))
+		}
 		if m.promptKind != promptNone {
 			return withPreviewThumb(m.updatePrompt(msg))
 		}
@@ -875,6 +880,9 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "@":
 		m.openAndFocusAgentPane()
 		return m, nil
+	case ":", "ctrl+k":
+		m.openCommandPalette()
+		return m, nil
 	case "?":
 		m.view = viewSettings
 		m.settingsCursor = 0
@@ -1084,6 +1092,8 @@ func (m Model) View() string {
 		frame = m.renderOpenWithView()
 	case viewDiskUsage:
 		frame = m.renderDiskUsageView()
+	case viewPalette:
+		frame = m.renderPaletteView()
 	default:
 		frame = m.renderBrowseView()
 	}
@@ -1582,6 +1592,7 @@ func (m Model) renderFooter(frameWidth int) string {
 			m.styles.FooterKey.Render("^F/)")+" Filter",
 			m.styles.FooterKey.Render("^P/^G)")+" Find/Grep",
 			m.styles.FooterKey.Render("@)")+" Agent",
+			m.styles.FooterKey.Render(":)")+" Cmds",
 			m.styles.FooterKey.Render("?)")+" Settings",
 			m.styles.FooterKey.Render("q)")+" Quit",
 		)
