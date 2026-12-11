@@ -475,6 +475,17 @@ func BuildPaletteCommands() []PaletteCommand {
 			},
 		},
 		{
+			ID: "macos.drag_out", Title: "Drag & Drop Selected Files to GUI Apps", Category: "macOS", Shortcut: "Ctrl+X",
+			Keywords: "dragon drag drop slack mail chrome figma share export",
+			Run: func(m *Model) tea.Cmd {
+				updated, cmd := m.startDragOut()
+				if um, ok := updated.(Model); ok {
+					*m = um
+				}
+				return cmd
+			},
+		},
+		{
 			ID: "macos.mount_eject", Title: "Mount Disk Image / Eject Volume", Category: "macOS", Shortcut: "M",
 			Keywords: "dmg iso usb unmount detach",
 			Run: func(m *Model) tea.Cmd {

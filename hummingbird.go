@@ -80,6 +80,7 @@ type Model struct {
 	revealFn            func(path string) error
 	copyPathFn            func(text string) error
 	copyFileFn            func(path string) error
+	dragOutFn             func(paths []string) error
 	readSystemClipboardFn func() (SystemClipboardContent, error)
 	cloudDownloadFn       func(path string) error
 	cloudEvictFn        func(path string) error
@@ -597,6 +598,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case systemClipboardLoadedMsg:
 		return m.handleSystemClipboardLoaded(msg)
 
+	case dragOutDoneMsg:
+		return m.handleDragOutDone(msg)
+
 	case previewThumbLoadedMsg:
 		return m.handlePreviewThumbLoaded(msg)
 
@@ -687,6 +691,8 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "ctrl+v":
 		return m.startSystemClipboardPaste(false)
+	case "ctrl+x":
+		return m.startDragOut()
 	case "tab":
 		if m.mode == modeHint {
 			m.mode = modeCursor
