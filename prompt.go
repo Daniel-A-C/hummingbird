@@ -178,6 +178,62 @@ func (m *Model) toggleMarkAll() {
 	}
 }
 
+func (m *Model) duplicateTargets() {
+	targets := m.targetEntries()
+	if len(targets) == 0 {
+		if entry, ok := m.activePreviewEntry(); ok {
+			targets = []Entry{entry}
+		}
+	}
+	if len(targets) == 0 {
+		m.statusMsg = "No item selected to duplicate"
+		return
+	}
+
+	duplicated := 0
+	var lastCreated string
+	for _, t := range targets {
+		if IsRemotePath(t.Path) {
+			ext := ""
+			stem := t.Name
+			if !t.IsDir {
+				ext = filepath.Ext(t.Name)
+				stem = strings.TrimSuffix(t.Name, ext)
+			}
+			dst := JoinRemotePath(m.currentDir, stem+" (copy)"+ext)
+			if err := m.activeFS().Copy(t.Path, dst); err != nil {
+				m.errMsg = fmt.Sprintf("Duplicate failed for %q: %v", t.Name, err)
+				break
+			}
+			delete(m.marked, t.Path)
+			lastCreated = dst
+			duplicated++
+			continue
+		}
+
+		dst, err := DuplicatePath(t.Path)
+		if err != nil {
+			m.errMsg = fmt.Sprintf("Duplicate failed for %q: %v", t.Name, err)
+			break
+		}
+		delete(m.marked, t.Path)
+		lastCreated = dst
+		duplicated++
+	}
+
+	m.reloadDir()
+	if duplicated == 1 && lastCreated != "" && !IsRemotePath(lastCreated) {
+		m.selectEntryByPath(lastCreated)
+	}
+	if m.errMsg == "" && duplicated > 0 {
+		if duplicated == 1 {
+			m.statusMsg = fmt.Sprintf("Duplicated %q → %q", targets[0].Name, filepath.Base(lastCreated))
+		} else {
+			m.statusMsg = fmt.Sprintf("Duplicated %d item(s)", duplicated)
+		}
+	}
+}
+
 func (m *Model) yankTargets(mode clipboardMode) {
 	targets := m.targetEntries()
 	if len(targets) == 0 {

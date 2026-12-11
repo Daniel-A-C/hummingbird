@@ -102,8 +102,16 @@ func MovePath(src, dst string) error {
 
 // UniqueDestPath generates a non-colliding destination path in dir, e.g. "foo (copy).txt".
 func UniqueDestPath(dir, name string) string {
-	ext := filepath.Ext(name)
-	stem := strings.TrimSuffix(name, ext)
+	return uniqueDestPath(dir, name, false)
+}
+
+func uniqueDestPath(dir, name string, isDir bool) string {
+	ext := ""
+	stem := name
+	if !isDir {
+		ext = filepath.Ext(name)
+		stem = strings.TrimSuffix(name, ext)
+	}
 	candidate := filepath.Join(dir, name)
 	if _, err := os.Lstat(candidate); os.IsNotExist(err) {
 		return candidate
@@ -120,6 +128,25 @@ func UniqueDestPath(dir, name string) string {
 			return candidate
 		}
 	}
+}
+
+// DuplicatePath creates a collision-safe in-place copy of src (file, symlink, or directory)
+// in the same parent directory without touching any clipboard state.
+func DuplicatePath(src string) (string, error) {
+	absSrc, err := filepath.Abs(src)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(absSrc)
+	if err != nil {
+		return "", err
+	}
+	isDir := info.IsDir() && info.Mode()&os.ModeSymlink == 0
+	dst := uniqueDestPath(filepath.Dir(absSrc), filepath.Base(absSrc), isDir)
+	if err := CopyPath(absSrc, dst); err != nil {
+		return "", err
+	}
+	return dst, nil
 }
 
 // IsSupportedArchive returns true for .zip, .tar.gz, and .tgz filenames.

@@ -62,6 +62,7 @@ type Model struct {
 	previewThumb          previewThumbState
 	diskUsage             diskUsageState
 	palette               paletteState
+	mouseClick            mouseClickState
 	volFreeBytes          uint64
 	volTotalBytes         uint64
 	volFreeSpaceFn        func(dir string) (uint64, uint64, error)
@@ -608,6 +609,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case dirChangedMsg:
 		return m.handleDirChanged(msg)
 
+	case tea.MouseMsg:
+		return withPreviewThumb(m.handleMouse(msg))
+
 	case tea.KeyMsg:
 		if m.view == viewSettings {
 			return withPreviewThumb(m.updateSettings(msg))
@@ -678,6 +682,9 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "ctrl+d":
 		return m, m.openDiskUsageView(m.currentDir)
+	case "alt+d":
+		m.duplicateTargets()
+		return m, nil
 	case "ctrl+v":
 		return m.startSystemClipboardPaste(false)
 	case "tab":
@@ -1075,6 +1082,8 @@ func (m Model) updateCursorMode(key string) (tea.Model, tea.Cmd) {
 		m.performUndo()
 	case "s":
 		return m, m.startFolderSizesCalc()
+	case "=", "+":
+		m.duplicateTargets()
 	}
 	return m, nil
 }
@@ -1626,7 +1635,7 @@ func main() {
 	tty, closeTTY := openTTY()
 	defer closeTTY()
 
-	opts := []tea.ProgramOption{tea.WithAltScreen()}
+	opts := []tea.ProgramOption{tea.WithAltScreen(), tea.WithMouseCellMotion()}
 	var renderer *lipgloss.Renderer
 	if tty != nil {
 		opts = append(opts, tea.WithInput(tty), tea.WithOutput(tty))

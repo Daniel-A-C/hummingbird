@@ -235,9 +235,17 @@ func BuildPaletteCommands() []PaletteCommand {
 		},
 		{
 			ID: "file.copy", Title: "Copy Selected to Clipboard", Category: "File Ops", Shortcut: "Y",
-			Keywords: "yank duplicate",
+			Keywords: "yank copy",
 			Run: func(m *Model) tea.Cmd {
 				m.yankTargets(clipCopy)
+				return nil
+			},
+		},
+		{
+			ID: "file.duplicate", Title: "Duplicate Selected Item(s) in Place", Category: "File Ops", Shortcut: "= / Alt+D",
+			Keywords: "clone copy in place finder",
+			Run: func(m *Model) tea.Cmd {
+				m.duplicateTargets()
 				return nil
 			},
 		},
