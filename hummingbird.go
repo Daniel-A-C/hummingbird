@@ -54,10 +54,13 @@ type Model struct {
 	activeTab           int
 	dualPane            bool
 	gitStatus           map[string]string
-	inspector           inspectorState
-	openWith            openWithState
-	agentPane           agentPaneState
-	quickLookFn         func(path string) error
+	inspector             inspectorState
+	openWith              openWithState
+	agentPane             agentPaneState
+	previewThumb          previewThumbState
+	imageProtoFn          func() TermImageProtocol
+	generateThumbFn       func(srcPath string, maxPx int) ([]byte, int, int, error)
+	quickLookFn           func(path string) error
 	openFn              func(path string) error
 	discoverAppsFn      func(path string) ([]AppCandidate, error)
 	openWithAppFn       func(appPath, targetPath string) error
@@ -488,7 +491,22 @@ func (m *Model) moveCursor(delta int) {
 }
 
 func (m Model) Init() tea.Cmd {
-	return nil
+	return m.maybeLoadPreviewThumb()
+}
+
+func withPreviewThumb(updated tea.Model, cmd tea.Cmd) (tea.Model, tea.Cmd) {
+	um, ok := updated.(Model)
+	if !ok {
+		return updated, cmd
+	}
+	thumbCmd := um.maybeLoadPreviewThumb()
+	if thumbCmd == nil {
+		return um, cmd
+	}
+	if cmd == nil {
+		return um, thumbCmd
+	}
+	return um, tea.Batch(cmd, thumbCmd)
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -497,7 +515,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.clampPagination()
-		return m, nil
+		return withPreviewThumb(m, nil)
 
 	case bulkRenameDoneMsg:
 		return m.handleBulkRenameDone(msg)
@@ -532,30 +550,33 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case systemClipboardLoadedMsg:
 		return m.handleSystemClipboardLoaded(msg)
 
+	case previewThumbLoadedMsg:
+		return m.handlePreviewThumbLoaded(msg)
+
 	case tea.KeyMsg:
 		if m.view == viewSettings {
-			return m.updateSettings(msg)
+			return withPreviewThumb(m.updateSettings(msg))
 		}
 		if m.view == viewSearch {
-			return m.updateSearch(msg)
+			return withPreviewThumb(m.updateSearch(msg))
 		}
 		if m.view == viewInspector {
-			return m.updateInspector(msg)
+			return withPreviewThumb(m.updateInspector(msg))
 		}
 		if m.view == viewOpenWith {
-			return m.updateOpenWith(msg)
+			return withPreviewThumb(m.updateOpenWith(msg))
 		}
 		if m.promptKind != promptNone {
-			return m.updatePrompt(msg)
+			return withPreviewThumb(m.updatePrompt(msg))
 		}
 		if m.agentPane.open && m.agentPane.focused {
-			return m.updateAgentPane(msg)
+			return withPreviewThumb(m.updateAgentPane(msg))
 		}
 		if m.sidebarFocused {
-			return m.updateSidebar(msg)
+			return withPreviewThumb(m.updateSidebar(msg))
 		}
 		m.statusMsg = ""
-		return m.updateBrowse(msg)
+		return withPreviewThumb(m.updateBrowse(msg))
 	}
 	return m, nil
 }
@@ -1004,9 +1025,16 @@ func (m Model) View() string {
 	}
 
 	if m.width <= 0 || m.height <= 0 {
+		if m.previewThumb.clearKitty {
+			return KittyClearSequence() + frame
+		}
 		return frame
 	}
-	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, frame)
+	placed := lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, frame)
+	if m.previewThumb.clearKitty {
+		return KittyClearSequence() + placed
+	}
+	return placed
 }
 
 func (m Model) renderBrowseView() string {

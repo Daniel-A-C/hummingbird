@@ -71,6 +71,10 @@ func GeneratePreview(entry Entry, maxLines, maxWidth int) PreviewContent {
 		return previewImage(entry, maxWidth)
 	}
 
+	if IsPDFExt(entry.Ext) {
+		return previewPDF(entry, maxWidth)
+	}
+
 	return previewTextOrBinary(entry, maxLines, maxWidth)
 }
 
@@ -196,10 +200,23 @@ func listArchiveEntries(archivePath string, limit int) ([]string, int, error) {
 
 func isImageExt(ext string) bool {
 	switch ext {
-	case "png", "jpg", "jpeg", "gif", "webp", "svg", "heic", "bmp", "tiff":
+	case "png", "jpg", "jpeg", "gif", "webp", "svg", "heic", "heif", "bmp", "tiff", "tif", "ico":
 		return true
 	}
 	return false
+}
+
+func previewPDF(entry Entry, maxWidth int) PreviewContent {
+	lines := []string{
+		fmt.Sprintf("Size: %s", FormatSize(entry.Size, false)),
+		"",
+		truncateToWidth("Press w for Quick Look", maxWidth),
+	}
+	return PreviewContent{
+		Title: entry.Name,
+		Kind:  "PDF Document",
+		Lines: lines,
+	}
 }
 
 func previewImage(entry Entry, maxWidth int) PreviewContent {

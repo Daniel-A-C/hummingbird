@@ -364,9 +364,37 @@ func (m Model) renderPreviewPane(width, height int) string {
 	} else {
 		pv := GeneratePreview(entry, innerH-2, innerW)
 		titleLine := m.styles.AppTitle.Render(truncateToWidth(pv.Title, innerW))
-		kindLine := m.styles.Muted.Render(truncateToWidth(pv.Kind, innerW))
+		kindText := pv.Kind
+		var contentLines []string
+
+		if IsThumbnailCandidate(entry) {
+			proto := m.activeImageProtocol()
+			thumbRows := innerH - 6
+			if thumbRows < 4 {
+				thumbRows = 4
+			}
+			key := thumbCacheKey(entry, proto, innerW, thumbRows)
+			if proto != imgProtoNone && m.previewThumb.cache != nil {
+				if cached, found := m.previewThumb.cache[key]; found && len(cached.lines) > 0 {
+					kindText = fmt.Sprintf("%s · %s", pv.Kind, cached.proto.Label())
+					contentLines = append(contentLines, cached.lines...)
+					metaLine := fmt.Sprintf("%s  ·  w: Quick Look", FormatSize(entry.Size, false))
+					contentLines = append(contentLines, "", m.styles.Muted.Render(truncateToWidth(metaLine, innerW)))
+				}
+			}
+			if len(contentLines) == 0 {
+				contentLines = append(contentLines, pv.Lines...)
+				if proto != imgProtoNone && m.previewThumb.pendingKey == key {
+					contentLines = append(contentLines, "", m.styles.Muted.Render("Rendering thumbnail…"))
+				}
+			}
+		} else {
+			contentLines = pv.Lines
+		}
+
+		kindLine := m.styles.Muted.Render(truncateToWidth(kindText, innerW))
 		lines := []string{titleLine, kindLine, ""}
-		lines = append(lines, pv.Lines...)
+		lines = append(lines, contentLines...)
 		if len(lines) > innerH {
 			lines = lines[:innerH]
 		}
