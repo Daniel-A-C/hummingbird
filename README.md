@@ -44,7 +44,7 @@ h                    # short alias
 Selecting a **directory** navigates into it. Selecting a **file** exits and
 leaves your shell in that file's directory; non-executable files are opened in
 your editor (`$HUMMINGBIRD_EDITOR`, then `$EDITOR`, then `nvim`/`vim`).
-On exit the screen is cleared and `ls -hl` is run.
+On exit the screen is cleared and `lc` (if installed) or `ls -hl` is run.
 
 ## How the directory change works
 

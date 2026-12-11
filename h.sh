@@ -39,7 +39,11 @@ else
     fi
 fi
 
-clear
-# ls -hl will show the contents of the current directory.
-# This will now always be the directory of the selected item (or the original if 'x')
-ls -hl
+if command -v lc >/dev/null 2>&1; then
+    lc
+else
+    clear
+    # ls -hl will show the contents of the current directory.
+    # This will now always be the directory of the selected item (or the original if 'x')
+    ls -hl
+fi

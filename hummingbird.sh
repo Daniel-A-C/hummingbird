@@ -96,8 +96,12 @@ hummingbird() {
         fi
     fi
 
-    clear
-    ls -hl
+    if command -v lc >/dev/null 2>&1; then
+        lc
+    else
+        clear
+        ls -hl
+    fi
 }
 
 alias h="hummingbird"
