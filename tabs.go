@@ -50,6 +50,7 @@ func (m *Model) restoreTab(tab TabState) {
 	m.page = tab.page
 	m.cursor = tab.cursor
 	m.clampPagination()
+	m.syncWatcher()
 }
 
 func (m *Model) syncActiveTab() {

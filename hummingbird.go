@@ -85,8 +85,9 @@ type Model struct {
 	resolveAgentBinFn   func(configured string) string
 	execAgentFn         func(spec AgentLaunchSpec) tea.Cmd
 	streamAgentFn       func(ctx context.Context, runID int, spec AgentLaunchSpec) <-chan tea.Msg
-	fs                  *RouterFS
-	lastLocalDir        string
+	fs                    *RouterFS
+	watcher               *DirWatcher
+	lastLocalDir          string
 	config              Config
 	configPath          string
 	settingsCursor      int
@@ -163,6 +164,7 @@ func NewModelWithConfig(startDir string, cfg Config, configPath string, styles S
 		iconMode:       ParseIconMode(cfg.Icons),
 		previewPane:    cfg.PreviewPane,
 		fs:             NewRouterFS(nil),
+		watcher:        NewDirWatcher(150 * time.Millisecond),
 		frecency:       frec,
 		frecencyPath:   frecPath,
 		trashStore:     trashStore,
@@ -402,6 +404,7 @@ func (m *Model) loadDir(dir string) bool {
 		m.gitStatus = LoadGitStatus(dir)
 	}
 	m.refreshVolumeFreeSpace()
+	m.syncWatcher()
 	m.filterQuery = ""
 	m.page = 0
 	m.cursor = 0
@@ -522,7 +525,17 @@ func (m *Model) moveCursor(delta int) {
 }
 
 func (m Model) Init() tea.Cmd {
-	return m.maybeLoadPreviewThumb()
+	var cmds []tea.Cmd
+	if thumbCmd := m.maybeLoadPreviewThumb(); thumbCmd != nil {
+		cmds = append(cmds, thumbCmd)
+	}
+	if watchCmd := m.startWatcherCmd(); watchCmd != nil {
+		cmds = append(cmds, watchCmd)
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	return tea.Batch(cmds...)
 }
 
 func withPreviewThumb(updated tea.Model, cmd tea.Cmd) (tea.Model, tea.Cmd) {
@@ -590,6 +603,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case diskUsageScanDoneMsg:
 		return m.handleDiskUsageScanDone(msg)
 
+	case dirChangedMsg:
+		return m.handleDirChanged(msg)
+
 	case tea.KeyMsg:
 		if m.view == viewSettings {
 			return withPreviewThumb(m.updateSettings(msg))
@@ -628,6 +644,7 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch key {
 	case "ctrl+c", "q":
 		m.cancelAgentRun()
+		m.closeWatcher()
 		return m, tea.Quit
 	case "esc":
 		if m.filterQuery != "" {
@@ -640,6 +657,7 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.cancelAgentRun()
+		m.closeWatcher()
 		return m, tea.Quit
 	case "ctrl+f":
 		m.openPrompt(promptFilter, m.filterQuery, len([]rune(m.filterQuery)), Entry{})
@@ -1611,6 +1629,7 @@ func main() {
 	cfg, cfgErr := LoadConfig(cfgPath)
 
 	m := NewModelWithConfig(startDir, cfg, cfgPath, NewStyles(renderer))
+	defer m.closeWatcher()
 	if cfgErr != nil {
 		m.errMsg = fmt.Sprintf("Config warning: %v", cfgErr)
 	}
