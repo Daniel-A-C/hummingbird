@@ -22,6 +22,7 @@ const (
 	viewSearch
 	viewInspector
 	viewOpenWith
+	viewDiskUsage
 )
 
 type inputMode int
@@ -58,6 +59,15 @@ type Model struct {
 	openWith              openWithState
 	agentPane             agentPaneState
 	previewThumb          previewThumbState
+	diskUsage             diskUsageState
+	volFreeBytes          uint64
+	volTotalBytes         uint64
+	volFreeSpaceFn        func(dir string) (uint64, uint64, error)
+	folderSizes           map[string]int64
+	folderSizesLoading    bool
+	folderSizeSeq         int
+	calcDirSizeFn         func(dir string) (int64, int)
+	scanDiskUsageFn       func(dir string) (DiskUsageScan, error)
 	imageProtoFn          func() TermImageProtocol
 	generateThumbFn       func(srcPath string, maxPx int) ([]byte, int, int, error)
 	quickLookFn           func(path string) error
@@ -347,12 +357,22 @@ func (m *Model) reloadDir() {
 		return
 	}
 	m.allEntries = entries
+	if len(m.folderSizes) > 0 {
+		for i := range m.allEntries {
+			if m.allEntries[i].IsDir {
+				if sz, ok := m.folderSizes[filepath.Clean(m.allEntries[i].Path)]; ok {
+					m.allEntries[i].Size = sz
+				}
+			}
+		}
+	}
 	if IsRemotePath(m.currentDir) {
 		m.gitStatus = nil
 	} else {
 		m.lastLocalDir = m.currentDir
 		m.gitStatus = LoadGitStatus(m.currentDir)
 	}
+	m.refreshVolumeFreeSpace()
 	m.errMsg = ""
 	m.applySort()
 }
@@ -365,12 +385,23 @@ func (m *Model) loadDir(dir string) bool {
 	}
 	m.currentDir = dir
 	m.allEntries = entries
+	m.folderSizesLoading = false
+	if len(m.folderSizes) > 0 {
+		for i := range m.allEntries {
+			if m.allEntries[i].IsDir {
+				if sz, ok := m.folderSizes[filepath.Clean(m.allEntries[i].Path)]; ok {
+					m.allEntries[i].Size = sz
+				}
+			}
+		}
+	}
 	if IsRemotePath(dir) {
 		m.gitStatus = nil
 	} else {
 		m.lastLocalDir = dir
 		m.gitStatus = LoadGitStatus(dir)
 	}
+	m.refreshVolumeFreeSpace()
 	m.filterQuery = ""
 	m.page = 0
 	m.cursor = 0
@@ -553,6 +584,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case previewThumbLoadedMsg:
 		return m.handlePreviewThumbLoaded(msg)
 
+	case folderSizesDoneMsg:
+		return m.handleFolderSizesDone(msg)
+
+	case diskUsageScanDoneMsg:
+		return m.handleDiskUsageScanDone(msg)
+
 	case tea.KeyMsg:
 		if m.view == viewSettings {
 			return withPreviewThumb(m.updateSettings(msg))
@@ -565,6 +602,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.view == viewOpenWith {
 			return withPreviewThumb(m.updateOpenWith(msg))
+		}
+		if m.view == viewDiskUsage {
+			return withPreviewThumb(m.updateDiskUsage(msg))
 		}
 		if m.promptKind != promptNone {
 			return withPreviewThumb(m.updatePrompt(msg))
@@ -613,6 +653,8 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+s", "alt+s":
 		m.openSearch(searchSpotlight)
 		return m, nil
+	case "ctrl+d":
+		return m, m.openDiskUsageView(m.currentDir)
 	case "ctrl+v":
 		return m.startSystemClipboardPaste(false)
 	case "tab":
@@ -1005,6 +1047,8 @@ func (m Model) updateCursorMode(key string) (tea.Model, tea.Cmd) {
 		}
 	case "u":
 		m.performUndo()
+	case "s":
+		return m, m.startFolderSizesCalc()
 	}
 	return m, nil
 }
@@ -1020,6 +1064,8 @@ func (m Model) View() string {
 		frame = m.renderInspectorView()
 	case viewOpenWith:
 		frame = m.renderOpenWithView()
+	case viewDiskUsage:
+		frame = m.renderDiskUsageView()
 	default:
 		frame = m.renderBrowseView()
 	}
@@ -1186,10 +1232,27 @@ func (m Model) renderLocationCard(frameWidth int) string {
 	if !IsRemotePath(rawPath) {
 		rawPath = shortenHomePath(rawPath)
 	}
-	displayPath := truncatePathLeft(rawPath, textWidth)
-	styledPath := m.styleBreadcrumb(displayPath)
 
-	return m.styles.LocationBox.Width(boxInnerWidth).Render(styledPath)
+	freeRight := ""
+	pathWidth := textWidth
+	if m.volFreeBytes > 0 && !IsRemotePath(m.currentDir) && textWidth >= 28 {
+		freeText := FormatSize(int64(m.volFreeBytes), false) + " free"
+		freeRight = m.styles.Muted.Render(freeText)
+		pathWidth = textWidth - lipgloss.Width(freeRight) - 2
+		if pathWidth < 8 {
+			pathWidth = 8
+			freeRight = ""
+		}
+	}
+
+	displayPath := truncatePathLeft(rawPath, pathWidth)
+	styledPath := m.styleBreadcrumb(displayPath)
+	content := styledPath
+	if freeRight != "" {
+		content = renderSplitLine(styledPath, freeRight, textWidth)
+	}
+
+	return m.styles.LocationBox.Width(boxInnerWidth).Render(content)
 }
 
 func (m Model) styleBreadcrumb(path string) string {
@@ -1286,7 +1349,19 @@ func (m Model) renderEntries(frameWidth int) string {
 
 		row := left
 		if showMeta {
-			sizeStr := fmt.Sprintf("%7s", FormatSize(entry.Size, entry.IsDir))
+			var sizeVal string
+			if entry.IsDir {
+				if sz, ok := m.folderSizes[filepath.Clean(entry.Path)]; ok {
+					sizeVal = FormatSize(sz, false)
+				} else if m.folderSizesLoading {
+					sizeVal = "…"
+				} else {
+					sizeVal = FormatSize(entry.Size, true)
+				}
+			} else {
+				sizeVal = FormatSize(entry.Size, false)
+			}
+			sizeStr := fmt.Sprintf("%7s", sizeVal)
 			timeStr := fmt.Sprintf("%6s", FormatRelativeTime(entry.ModTime, now))
 			meta := m.styles.Meta.Render(sizeStr + "  " + timeStr)
 			row = renderSplitLine(left, meta, frameWidth)
